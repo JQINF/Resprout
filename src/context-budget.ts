@@ -21,6 +21,7 @@ export interface PromptMessage extends LooseMessage {
   content: string;
   kind?: ContextMessageKind;
   assetId?: string;
+  pathDepth?: number;
 }
 
 export interface ContextMessage extends PromptMessage {
@@ -60,6 +61,16 @@ export function originalContextMessages(messages: readonly LooseMessage[]): Loos
   return [...source];
 }
 
+export function durableConversationContent(messages: readonly PromptMessage[], hasParent: boolean): string {
+  return messages
+    .filter(message => message.kind !== 'history' && message.kind !== 'notice' && message.kind !== 'image')
+    .filter(message => !hasParent || message.pathDepth === undefined || message.pathDepth === 0)
+    .map(message => message.content)
+    .filter(Boolean)
+    .join('\n\n')
+    .trim();
+}
+
 const REQUIRED_KINDS: ReadonlySet<string> = new Set(['task', 'selection', 'page', 'instruction', 'image']);
 
 function characterWeight(character: string): number {
@@ -92,12 +103,17 @@ function takeTokens(text: string, maximum: number, fromEnd = false): string {
 
 function abbreviateToTokens(value: unknown, maximum: number): string {
   const text = String(value ?? '');
-  if (estimateTextTokens(text) <= maximum) return text;
-  if (maximum <= 48) return takeTokens(text, maximum);
-  const available = maximum - 16;
-  const head = takeTokens(text, Math.max(24, Math.floor(available * 0.6)));
-  const tail = takeTokens(text, Math.max(16, Math.floor(available * 0.4)), true);
-  return `${head}\n…[该段中部已省略]…\n${tail}`;
+  const limit = Math.max(0, Math.floor(maximum));
+  if (estimateTextTokens(text) <= limit) return text;
+  if (limit === 0) return '';
+  const marker = '\n…[该段中部已省略]…\n';
+  const markerTokens = estimateTextTokens(marker);
+  if (limit <= markerTokens + 2) return takeTokens(text, limit);
+  const available = limit - markerTokens;
+  const head = takeTokens(text, Math.floor(available * 0.6));
+  const tail = takeTokens(text, available - Math.floor(available * 0.6), true);
+  const result = `${head}${marker}${tail}`;
+  return estimateTextTokens(result) <= limit ? result : takeTokens(text, limit);
 }
 
 function totalTokensOf(items: readonly PromptMessage[]): number {
@@ -106,7 +122,7 @@ function totalTokensOf(items: readonly PromptMessage[]): number {
 
 export function fitMessagesToBudget(
   messages: readonly PromptMessage[],
-  { budget = CONTEXT_BUDGETS.chat, recentHistory = 4 }: FitMessagesOptions = {},
+  { budget = CONTEXT_BUDGETS.chat, recentHistory = Infinity }: FitMessagesOptions = {},
 ): ContextMessage[] {
   const working: ContextMessage[] = messages.map((message, index) => ({
     ...message,
@@ -114,50 +130,84 @@ export function fitMessagesToBudget(
     content: String(message.content ?? ''),
     kind: message.kind ?? 'history',
   }));
-  const contentBudget = Math.max(256, budget - 128);
-  const required = working.filter(message => REQUIRED_KINDS.has(message.kind));
-  const optional = working.filter(message => !REQUIRED_KINDS.has(message.kind));
-  let requiredTruncated = 0;
-  const shrinkOrder = [...required].sort((a, b) => messageTokens(b) - messageTokens(a));
-  while (totalTokensOf(required) > contentBudget) {
-    const target = shrinkOrder.find(message => messageTokens(message) > 512);
-    if (!target) break;
-    const reduction = Math.min(totalTokensOf(required) - contentBudget, messageTokens(target) - 512);
-    target.content = abbreviateToTokens(target.content, messageTokens(target) - 4 - reduction);
-    requiredTruncated += 1;
+  const totalBudget = Math.max(0, Math.floor(budget));
+  const contentBudget = totalBudget - Math.min(128, Math.floor(totalBudget / 4));
+  const allRequired = working.filter(message => REQUIRED_KINDS.has(message.kind)
+    && (message.kind !== 'selection' || (message.pathDepth ?? 0) === 0));
+  const requiredSet = new Set(allRequired);
+  const optional = working.filter(message => !requiredSet.has(message));
+  const omitted = new Set<ContextMessage>();
+  const maximumRequiredCount = Math.floor(contentBudget / 5);
+  const required = allRequired.slice(Math.max(0, allRequired.length - maximumRequiredCount));
+  for (const message of allRequired) if (!required.includes(message)) omitted.add(message);
+  const requiredTruncated = new Set<ContextMessage>();
+  const shrinkToFloor = (floor: number): void => {
+    const shrinkOrder = [...required].sort((a, b) => messageTokens(b) - messageTokens(a));
+    while (totalTokensOf(required) > contentBudget) {
+      const target = shrinkOrder.find(message => estimateTextTokens(message.content) > floor);
+      if (!target) break;
+      const contentTokens = messageTokens(target) - 4;
+      const reduction = Math.min(totalTokensOf(required) - contentBudget, contentTokens - floor);
+      target.content = abbreviateToTokens(target.content, contentTokens - reduction);
+      requiredTruncated.add(target);
+    }
+  };
+  shrinkToFloor(512);
+  if (totalTokensOf(required) > contentBudget) shrinkToFloor(64);
+  if (totalTokensOf(required) > contentBudget) {
+    const share = Math.max(1, Math.floor((contentBudget - required.length * 4) / required.length));
+    for (const message of required) {
+      if (estimateTextTokens(message.content) <= share) continue;
+      message.content = abbreviateToTokens(message.content, share);
+      requiredTruncated.add(message);
+    }
   }
 
-  const history = optional.filter(message => message.kind === 'history');
-  const recent = new Set(history.slice(-recentHistory));
-  const candidates = [
-    ...optional.filter(message => message.kind === 'document'),
-    ...history.filter(message => recent.has(message)),
-  ];
+  const history = recentHistory > 0 ? optional.filter(message => message.kind === 'history').slice(-recentHistory) : [];
+  const candidates: ContextMessage[][] = [];
+  while (history.length) {
+    const latest = history.pop()!;
+    const question = history.at(-1);
+    candidates.push(latest.role === 'assistant' && question?.role === 'user' ? [history.pop()!, latest] : [latest]);
+  }
+  candidates.push(...optional.filter(message => message.kind === 'document' || message.kind === 'selection')
+    .reverse().map(message => [message]));
   const kept = new Set<ContextMessage>(required);
-  const omitted = new Set<ContextMessage>();
-  for (const message of candidates) {
-    const remaining = contentBudget - totalTokensOf([...kept]);
-    if (remaining >= messageTokens(message)) {
+  let usedTokens = totalTokensOf(required);
+  let optionalTruncated = 0;
+  for (const group of candidates) {
+    const remaining = contentBudget - usedTokens;
+    const cost = totalTokensOf(group);
+    if (cost > remaining && remaining < 128 * group.length) continue;
+    const share = Math.floor(remaining / group.length);
+    let available = remaining;
+    for (const [index, message] of group.entries()) {
+      const allocation = index === group.length - 1 ? available : share;
+      if (cost > remaining && messageTokens(message) > allocation) {
+        message.content = abbreviateToTokens(message.content, allocation - 4);
+        optionalTruncated += 1;
+      }
+      const tokens = messageTokens(message);
       kept.add(message);
-    } else if (remaining >= 768) {
-      message.content = abbreviateToTokens(message.content, remaining - 4);
-      kept.add(message);
-    } else {
-      omitted.add(message);
+      usedTokens += tokens;
+      available -= tokens;
     }
   }
   for (const message of optional) if (!kept.has(message)) omitted.add(message);
 
   const notices: string[] = [];
   if (omitted.size) notices.push(`省略了 ${omitted.size} 条较早或低优先级材料`);
-  if (requiredTruncated) notices.push(`${requiredTruncated} 条高优先级材料按头尾保留为节选`);
+  if (requiredTruncated.size) notices.push(`${requiredTruncated.size} 条高优先级材料保留为节选`);
+  if (optionalTruncated) notices.push(`${optionalTruncated} 条历史消息或资料保留为节选`);
   const result: ContextMessage[] = working.filter(message => kept.has(message));
   if (notices.length) {
-    result.unshift({
+    const notice: ContextMessage = {
       role: 'user',
       kind: 'notice',
       content: `上下文管理说明：${notices.join('；')}。当前任务、选中原文和最近上下文优先保留。`,
-    });
+    };
+    const current = result.findIndex(message => message.pathDepth === 0 || message.kind === 'task' || message.kind === 'instruction');
+    if (usedTokens + messageTokens(notice) <= totalBudget) result.splice(current < 0 ? result.length : current, 0, notice);
   }
   sourceContexts.set(result, messages);
   return result;

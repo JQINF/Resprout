@@ -32,9 +32,16 @@ export function looksLikeDiagram(value: string): boolean {
   return diagramPattern.test(value);
 }
 
+function normalizeDollarBlock(leading: string, indent: string, delimiter: string, body: string, trailingText: boolean): string {
+  if (!body.includes('\n')) return leading + indent + delimiter + body + delimiter;
+  const lines = body.replace(/^[ \t]*\r?\n/, '').replace(/\r?\n[ \t]*$/, '').trimEnd().split(/\r?\n/);
+  const formula = lines.map(line => line.startsWith(indent) ? line : indent + line).join('\n');
+  return leading + [indent + delimiter, formula, indent + delimiter].join('\n') + (trailingText ? '\n' + indent : '');
+}
+
 export function normalizeMathSyntax(content: string): string {
   return content.replace(
-    /(^|\n)([ \t]*)(`{3,}|~{3,})[ \t]*([^\n`]*)\n([\s\S]*?)\n\2\3[ \t]*(?=\n|$)|(`+)([^`\n]+?)\6(?!`)|\\\(([\s\S]*?)\\\)|([ \t]*)\\\[([\s\S]*?)\\\]/g,
+    /(^|\n)([ \t]*)(`{3,}|~{3,})[ \t]*([^\n`]*)\n([\s\S]*?)\n\2\3[ \t]*(?=\n|$)|(`+)([^`\n]+?)\6(?!`)|\\\(([\s\S]*?)\\\)|([ \t]*)\\\[([\s\S]*?)\\\]|(^|\n)([ \t]*)(?<dollarFence>[$]{2,})(?!\$)((?:\\[\s\S]|[^\\$]|\$(?!\$))*?)\k<dollarFence>(?!\$)/g,
     (
       match: string,
       leading: string,
@@ -47,7 +54,18 @@ export function normalizeMathSyntax(content: string): string {
       inlineMath: string | undefined,
       displayIndent: string | undefined,
       displayMath: string | undefined,
+      dollarLeading: string | undefined,
+      dollarIndent: string | undefined,
+      dollarFence: string | undefined,
+      dollarMath: string | undefined,
+      offset: number,
+      source: string,
     ): string => {
+      if (dollarFence && dollarMath !== undefined) {
+        const trailingText = !/^[ \t]*(?:\r?\n|$)/.test(source.slice(offset + match.length));
+        if (!trailingText && /^[ \t]*\r?\n/.test(dollarMath) && /\r?\n[ \t]*$/.test(dollarMath)) return match;
+        return normalizeDollarBlock(dollarLeading ?? '', dollarIndent ?? '', dollarFence, dollarMath, trailingText);
+      }
       if (inlineFence) {
         if (inlineCode === undefined) return match;
         return looksLikeMath(inlineCode) && !looksLikeCode(inlineCode) && !looksLikeDiagram(inlineCode) ? `$${inlineCode.trim()}$` : match;

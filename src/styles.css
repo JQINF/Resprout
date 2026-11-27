@@ -490,15 +490,23 @@ button:not(:disabled):active { transform: translateY(0) scale(0.98); }
 .selection-frame-corner.bottom-left { bottom: -7px; left: -7px; cursor: nesw-resize; }
 .selection-frame-corner.bottom-right { right: -7px; bottom: -7px; cursor: nwse-resize; }
 .react-flow { background: #f4f7f3; }
-.react-flow__pane { cursor: grab; }
-.react-flow.dragging .react-flow__pane { cursor: grabbing; }
+.react-flow__pane.draggable,
+.react-flow__pane.dragging { cursor: default; }
+.react-flow__pane::before { content: ""; position: absolute; inset: 0; }
+.react-flow__pane.draggable::before { cursor: default; }
+.react-flow__pane.dragging::before { cursor: grabbing; }
+.react-flow__pane.selection,
+.react-flow__pane.selection::before { cursor: default; }
 .react-flow__viewport { will-change: transform; }
 .react-flow__node { font-family: inherit; }
+.react-flow__node.draggable,
+.react-flow__node.draggable.dragging { cursor: default; }
 .node-card-frame { position: relative; display: flex; flex: 1; min-width: 0; min-height: 0; }
 .conversation-node.question .node-card-frame { flex: 0 0 auto; align-self: stretch; }
 .node-drag-frame { position: absolute; inset: 0; z-index: 8; pointer-events: none; }
 .node-drag-edge { --outset: var(--node-drag-outset, 12px); position: absolute; pointer-events: auto; cursor: grab; touch-action: none; }
-.node-drag-edge:active { cursor: grabbing; }
+.node-drag-edge:active,
+.react-flow__node.dragging .node-drag-edge { cursor: grabbing; }
 .node-drag-edge.top, .node-drag-edge.bottom {
   inset-inline: calc(-1 * var(--outset));
   height: calc(var(--outset) + 5px);
@@ -651,6 +659,7 @@ button:not(:disabled):active { transform: translateY(0) scale(0.98); }
   scrollbar-width: none;
   padding-right: 10px;
   color: #26372d;
+  cursor: text;
   font-size: 14px;
   line-height: 1.7;
   white-space: pre-wrap;
@@ -1367,7 +1376,7 @@ button:not(:disabled):active { transform: translateY(0) scale(0.98); }
   white-space: nowrap;
 }
 .node-copy:hover { color: #376c49; border-color: #9ab3a0; }
-.quote-popup { position: fixed; z-index: 20; display: flex; flex-direction: column; gap: 8px; max-width: calc(100vw - 24px); }
+.quote-popup { position: fixed; z-index: 45; display: flex; flex-direction: column; gap: 8px; max-width: calc(100vw - 24px); }
 .quote-popup-row {
   position: relative;
   display: flex;
@@ -1644,6 +1653,7 @@ button:not(:disabled):active { transform: translateY(0) scale(0.98); }
   overflow: auto;
   padding: 12px 16px;
   color: #26372d;
+  cursor: text;
   font-size: 14px;
   line-height: 1.7;
   user-select: text;
@@ -1686,3 +1696,78 @@ button:not(:disabled):active { transform: translateY(0) scale(0.98); }
 }
 .pinned-output-dot:hover { background: #376c49; box-shadow: 0 0 0 3px rgba(55, 108, 73, 0.12); }
 .pdf-viewer { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+
+/* 连续对话卡片 */
+.thread-node { min-height: 0; }
+.thread-node-card { padding: 0; }
+.thread-conversation { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; }
+.thread-header { position: relative; z-index: 8; padding: 8px 12px 8px 16px; }
+.thread-title { flex: 1; min-width: 0; overflow: hidden; color: #415448; font-size: 13px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.thread-model-label { min-width: 0; max-width: 140px; overflow: hidden; color: #6a7d6f; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.thread-header .node-pin-button { flex: 0 0 22px; }
+.thread-body { position: relative; display: flex; flex: 1; min-height: 0; }
+.thread-messages { flex: 1; min-width: 0; min-height: 0; overflow: auto; padding: 16px; scrollbar-width: thin; scrollbar-color: #b8c9ba transparent; }
+.thread-empty { display: grid; min-height: 100%; place-items: center; color: #6a7d6f; font-size: 13px; text-align: center; }
+.thread-message { position: relative; min-width: 0; }
+.thread-message + .thread-message { margin-top: 16px; }
+.thread-message-user { display: flex; justify-content: flex-end; }
+.thread-user-bubble {
+  max-width: 86%;
+  padding: 8px 12px;
+  border: 1px solid #c2d8c5;
+  border-radius: 13px;
+  color: #26372d;
+  background: #edf5ee;
+  font-size: 14px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.thread-assistant-content {
+  position: relative;
+  min-width: 0;
+  color: #26372d;
+  font-size: 14px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.thread-assistant-content .thinking-placeholder { min-height: 36px; place-content: center start; }
+.thread-message-meta { display: flex; align-items: center; gap: 8px; min-height: 22px; margin-top: 6px; color: #6a7d6f; font-size: 11px; }
+.thread-message-meta .node-copy { flex: 0 0 auto; margin-left: auto; }
+.thread-composer {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: flex-end;
+  gap: 8px;
+  margin: 0 12px 12px;
+  padding: 5px;
+  border: 1px solid #cbd9cd;
+  border-radius: 13px;
+  background: #f8faf7;
+}
+.thread-composer:focus-within { border-color: #86a18b; box-shadow: 0 0 0 2px rgba(111, 150, 122, 0.12); }
+.thread-composer textarea {
+  flex: 1;
+  min-width: 0;
+  min-height: 32px;
+  max-height: 108px;
+  padding: 5px 7px;
+  border: 0;
+  outline: 0;
+  color: #26372d;
+  background: transparent;
+  font: inherit;
+  font-size: 13px;
+  line-height: 22px;
+  resize: none;
+  field-sizing: content;
+  scrollbar-width: thin;
+}
+.thread-composer textarea::placeholder { color: #6a7d6f; }
+.thread-composer textarea[readonly] { color: #6a7d6f; cursor: wait; }
+.thread-send { flex: 0 0 auto; min-height: 32px; padding: 0 12px; border: 0; border-radius: 8px; color: #fff; background: #527d60; font-size: 12px; font-weight: 600; cursor: pointer; }
+.thread-send:not(:disabled):hover { background: #376c49; }
+.thread-send:disabled { color: #6a7d6f; background: #e8eee7; cursor: default; }
+.thread-latest { position: absolute; bottom: 8px; left: 0; right: 0; z-index: 3; width: max-content; margin-inline: auto; padding: 6px 11px; border: 1px solid #cbd9cd; border-radius: 999px; color: #476451; background: #f8faf7; box-shadow: 0 3px 12px rgba(41, 65, 48, 0.12); font-size: 11px; cursor: pointer; }

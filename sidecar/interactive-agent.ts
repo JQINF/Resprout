@@ -6,6 +6,7 @@ import { createProviderModels } from './model-stream.ts';
 import type { ProviderConfig } from './provider-store.ts';
 import type { ChatEventSink } from './agent-loop.ts';
 import { createInteractivePreview } from './interactive-preview.ts';
+import { compactionForContextWindow } from './compaction-policy.ts';
 import {
   INTERACTIVE_AGENT_BUDGET,
   InteractiveAgentState,
@@ -167,11 +168,13 @@ export async function runInteractiveAgent(input: {
       });
     }
     harness = await Harness.open(new MemoryStorage(), { models, registry, settings: { toolExecution: 'sequential', retry: { maxRetries: 0 }, stream: { timeoutMs: 60000, maxRetries: 0 } } }, BACKGROUND_CONTEXT);
+    const agentProvider = input.provider.kind === 'deepseek' ? 'deepseek' : input.provider.id;
+    const contextWindow = models.getModel(agentProvider, input.modelId)?.contextWindow ?? 128000;
     const conversation = await harness.root(BACKGROUND_CONTEXT, { agent: {
-      model: { provider: input.provider.kind === 'deepseek' ? 'deepseek' : input.provider.id, modelId: input.modelId },
+      model: { provider: agentProvider, modelId: input.modelId },
       extensions: [extension], instructions: INSTRUCTIONS,
       maxTurns: INTERACTIVE_AGENT_BUDGET.modelTurns * (INTERACTIVE_AGENT_BUDGET.iterations + 1),
-      compaction: { enabled: false },
+      compaction: compactionForContextWindow(contextWindow),
     } });
     const watch = await conversation.watch(BACKGROUND_CONTEXT);
     watch.start(async call => {

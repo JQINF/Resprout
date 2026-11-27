@@ -242,6 +242,19 @@ function readChatOptions(value: unknown): ChatRequestOptions {
   if (typeof value.requestId === 'string') options.requestId = value.requestId;
   if (typeof value.parentRequestId === 'string') options.parentRequestId = value.parentRequestId;
   if (typeof value.conversationContent === 'string') options.conversationContent = value.conversationContent;
+  const plan = value.contextPlan;
+  const isContextKey = (key: unknown): key is string => typeof key === 'string' && /^[0-9a-f]{64}$/.test(key);
+  if (isRecord(plan) && isContextKey(plan.contextKey)
+    && typeof plan.inputStart === 'number' && Number.isSafeInteger(plan.inputStart) && plan.inputStart >= 0) {
+    options.contextPlan = { contextKey: plan.contextKey, inputStart: plan.inputStart };
+    if (isRecord(plan.parent) && isContextKey(plan.parent.contextKey) && isContextKey(plan.parent.answerKey)) {
+      options.contextPlan.parent = {
+        contextKey: plan.parent.contextKey,
+        answerKey: plan.parent.answerKey,
+        fork: plan.parent.fork === true,
+      };
+    }
+  }
   if (typeof value.schemaName === 'string') options.schemaName = value.schemaName;
   if (typeof value.temperature === 'number') options.temperature = value.temperature;
   if (isJsonValue(value.schema)) options.schema = value.schema;
@@ -338,6 +351,7 @@ async function handleChat(request: IncomingMessage, response: ServerResponse): P
       webSearch,
       parentRequestId: options.parentRequestId,
       conversationContent: options.conversationContent,
+      contextPlan: options.contextPlan,
       onEvent: event => writeEvent(response, event),
     });
     writeEvent(response, {

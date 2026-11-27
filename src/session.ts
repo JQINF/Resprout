@@ -12,6 +12,8 @@ export interface NodeSize {
 }
 
 export const DEFAULT_ANSWER_SIZE: NodeSize = { width: 720, height: 480 };
+export const DEFAULT_CONVERSATION_SIZE: NodeSize = { width: 720, height: 640 };
+export const NODE_HORIZONTAL_GAP = 72;
 export const NODE_VERTICAL_GAP = 48;
 export const DEFAULT_MULTI_MODEL_SIZE: NodeSize = { width: 260, height: 220 };
 export const DEFAULT_MULTI_INTERACTIVE_SIZE: NodeSize = { width: 260, height: 150 };
@@ -176,7 +178,7 @@ export interface Highlight {
 
 export type NodeRole = 'user' | 'assistant' | 'interactive' | 'reference';
 export type NodeType = 'root' | 'question' | 'chat' | 'interactive' | 'reference' | 'multi';
-export type CanvasNodeType = 'conversation' | 'interactive' | 'pdf' | 'image' | 'multi';
+export type CanvasNodeType = 'conversation' | 'interactive' | 'pdf' | 'image' | 'multi' | 'thread';
 export type AssetKind = 'pdf' | 'image';
 export type ModelInput = 'text' | 'image';
 export type GenerationRunKind = 'answer' | 'interactive';
@@ -258,6 +260,8 @@ export type ConversationNodeData = {
   cancelled?: boolean;
   highlights?: Highlight[];
   autoFocus?: boolean;
+  threadRootId?: string;
+  threadMessageIds?: string[];
 };
 
 export type ConversationEdgeData = {
@@ -270,6 +274,8 @@ export type ConversationEdgeData = {
   highlightId?: string | null;
   checkpoint?: boolean;
   renderLayer?: number;
+  threadRootId?: string;
+  sourceMessageId?: string;
 };
 
 export type ConversationNode = Node<ConversationNodeData, CanvasNodeType>;
@@ -289,6 +295,7 @@ export interface SessionSnapshot {
   session: Session;
   nodes: ConversationNode[];
   edges: ConversationEdge[];
+  conversationRootIds?: string[];
 }
 
 export type ExportNodeStatus = 'interrupted' | 'fallback' | 'failed' | 'unverified' | 'ready';
@@ -337,10 +344,11 @@ function restoredModelSelections(value: unknown): ModelSelection[] {
   return value.filter(isModelSelection);
 }
 
-export function exportSessionSnapshot(session: Session, nodes: ConversationNode[], edges: ConversationEdge[]) {
+export function exportSessionSnapshot(session: Session, nodes: ConversationNode[], edges: ConversationEdge[], conversationRootIds: readonly string[] = []) {
   return {
     schemaVersion: 1 as const,
     session: { ...session, updatedAt: new Date().toISOString() },
+    ...(conversationRootIds.length ? { conversationRootIds: [...conversationRootIds] } : {}),
     nodes: nodes.map(node => {
       const status: ExportNodeStatus = node.data.pending
         ? 'interrupted'
@@ -384,6 +392,7 @@ export function exportSessionSnapshot(session: Session, nodes: ConversationNode[
         collapsed: false,
         createdAt: node.data.createdAt ?? null,
         highlights: node.data.highlights ?? [],
+        ...(node.data.threadRootId ? { threadRootId: node.data.threadRootId } : {}),
       };
     }),
     edges: edges.map(edge => ({
@@ -400,8 +409,8 @@ export function exportSessionSnapshot(session: Session, nodes: ConversationNode[
   };
 }
 
-export function exportSession(session: Session, nodes: ConversationNode[], edges: ConversationEdge[]): string {
-  return JSON.stringify(exportSessionSnapshot(session, nodes, edges), null, 2);
+export function exportSession(session: Session, nodes: ConversationNode[], edges: ConversationEdge[], conversationRootIds: readonly string[] = []): string {
+  return JSON.stringify(exportSessionSnapshot(session, nodes, edges, conversationRootIds), null, 2);
 }
 
 interface ImportedNode {
@@ -459,6 +468,9 @@ export function importSession(text: string): SessionSnapshot {
       template: sessionValue.template === 'project' ? 'project' : 'learning',
       createdAt: String(sessionValue.createdAt ?? new Date().toISOString()),
     },
+    conversationRootIds: Array.isArray(value.conversationRootIds)
+      ? [...new Set(value.conversationRootIds.filter((id): id is string => typeof id === 'string' && ids.has(id)))]
+      : [],
     nodes: importedNodes.map((imported): ConversationNode => {
       const node = imported.value;
       const role: NodeRole = node.role === 'interactive' ? 'interactive' : node.role === 'assistant' ? 'assistant' : node.role === 'reference' ? 'reference' : 'user';
@@ -531,6 +543,7 @@ export function importSession(text: string): SessionSnapshot {
           reviewAdvisories,
           createdAt: isFiniteNumber(node.createdAt) ? node.createdAt : Date.now(),
           highlights: sanitizeHighlights(node.highlights),
+          threadRootId: typeof node.threadRootId === 'string' && ids.has(node.threadRootId) ? node.threadRootId : undefined,
         },
       };
     }),

@@ -4,11 +4,12 @@ import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completio
 import { deepseekProvider } from '@earendil-works/pi-ai/providers/deepseek';
 import { providerModelInputs } from './provider-store.ts';
 import type { ProviderConfig } from './provider-store.ts';
+import { QUICK_ACTION_RESPONSE_RULES } from '../src/quick-actions.ts';
 
 export const deepseekModels: MutableModels = createModels();
 deepseekModels.setProvider(deepseekProvider());
 
-export const QUICK_ACTION_SYSTEM_PROMPT = '根据用户任务和提供的资料作答。任务中的自我介绍描述的是用户本人，不是助手身份。解释时从知识点本身讲起，使用适合目标读者的词汇、例子和细节。只有用户明确要求角色扮演时，才按指定角色回答。';
+export const QUICK_ACTION_SYSTEM_PROMPT = QUICK_ACTION_RESPONSE_RULES;
 
 export interface ModelStreamOptions {
   quickAction?: boolean;
@@ -96,7 +97,10 @@ export function modelStream(
 ): AssistantMessageEventStream {
   let requestContext = context;
   if (options.quickAction === true) {
-    requestContext = { ...requestContext, systemPrompt: QUICK_ACTION_SYSTEM_PROMPT };
+    const systemPrompt = [requestContext.systemPrompt, QUICK_ACTION_SYSTEM_PROMPT]
+      .filter((part): part is string => Boolean(part))
+      .join('\n\n');
+    requestContext = { ...requestContext, systemPrompt };
   }
   if (provider.kind === 'deepseek' && options.structuredOutput && options.schema) {
     const systemPrompt = [requestContext.systemPrompt, '请输出一个有效的 JSON 对象。']

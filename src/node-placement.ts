@@ -7,9 +7,9 @@
 
 import type { CSSProperties } from 'react';
 import type { XYPosition } from '@xyflow/react';
-import { DEFAULT_ANSWER_SIZE, DEFAULT_INTERACTIVE_SIZE, DEFAULT_MULTI_INTERACTIVE_SIZE, DEFAULT_MULTI_MODEL_SIZE, NODE_VERTICAL_GAP } from './session.ts';
+import { DEFAULT_ANSWER_SIZE, DEFAULT_INTERACTIVE_SIZE, DEFAULT_MULTI_INTERACTIVE_SIZE, DEFAULT_MULTI_MODEL_SIZE, NODE_HORIZONTAL_GAP, NODE_VERTICAL_GAP } from './session.ts';
 
-const NODE_GAP = 40;
+const NODE_GAP = NODE_HORIZONTAL_GAP;
 /** 空位扫描上限：先右后下，最多 4 列 × 6 行；更大范围宁可以小错位重叠。 */
 const MAX_SEARCH_COLUMNS = 4;
 const MAX_SEARCH_ROWS = 6;
@@ -78,11 +78,11 @@ export function findFreePosition(position: XYPosition, size: PlacementSize, node
   return { x: Math.round(position.x + FALLBACK_STAGGER), y: Math.round(position.y + FALLBACK_STAGGER) };
 }
 
-function childDesiredPosition(source: PlacementNode, size: PlacementSize, anchorY: number): XYPosition {
+function childDesiredPosition(source: PlacementNode, size: PlacementSize, anchorY?: number): XYPosition {
   const bounds = placementNodeBounds(source);
   return {
-    x: bounds.x + bounds.w + 56,
-    y: bounds.y + Math.max(0, anchorY - size.h / 2),
+    x: bounds.x + bounds.w + NODE_HORIZONTAL_GAP,
+    y: bounds.y + (anchorY ?? bounds.h / 2) - size.h / 2,
   };
 }
 
@@ -90,7 +90,7 @@ export function findChildPosition(
   source: PlacementNode,
   size: PlacementSize,
   nodes: readonly PlacementNode[],
-  anchorY = 0,
+  anchorY?: number,
 ): XYPosition {
   return findFreePosition(childDesiredPosition(source, size, anchorY), size, nodes);
 }
@@ -109,6 +109,34 @@ export interface MultiChildPlacement {
   relocations: ReadonlyMap<string, XYPosition>;
 }
 
+function radialDirection(origin: XYPosition, bounds: PlacementBounds): XYPosition {
+  const dx = bounds.x + bounds.w / 2 - origin.x;
+  const dy = bounds.y + bounds.h / 2 - origin.y;
+  const length = Math.hypot(dx, dy);
+  if (!length) return { x: 0, y: 1 };
+  return { x: dx / length, y: dy / length };
+}
+
+function displaceRadially(area: PlacementBounds, current: PlacementBounds, direction: XYPosition): PlacementBounds {
+  const areaCenter = { x: area.x + area.w / 2, y: area.y + area.h / 2 };
+  const currentCenter = { x: current.x + current.w / 2, y: current.y + current.h / 2 };
+  const horizontal = Math.abs(direction.x);
+  const vertical = Math.abs(direction.y);
+  const areaRadius = (area.w * horizontal + area.h * vertical) / 2;
+  const currentRadius = (current.w * horizontal + current.h * vertical) / 2;
+  const gap = NODE_GAP * horizontal + NODE_VERTICAL_GAP * vertical;
+  const distance = Math.max(1, Math.ceil(
+    (areaCenter.x - currentCenter.x) * direction.x
+    + (areaCenter.y - currentCenter.y) * direction.y
+    + areaRadius + currentRadius + gap,
+  ));
+  return {
+    ...current,
+    x: Math.round(current.x + direction.x * distance),
+    y: Math.round(current.y + direction.y * distance),
+  };
+}
+
 export function makeRoomForPosition(
   position: XYPosition,
   size: PlacementSize,
@@ -117,12 +145,12 @@ export function makeRoomForPosition(
   const rounded = { x: Math.round(position.x), y: Math.round(position.y) };
   const boundsById = new Map(nodes.map(node => [node.id, placementNodeBounds(node)]));
   const relocations = new Map<string, XYPosition>();
+  const directions = new Map<string, XYPosition>();
+  const origin = { x: rounded.x + size.w / 2, y: rounded.y + size.h / 2 };
   const queue: (PlacementBounds & { id?: string })[] = [{ ...rounded, ...size }];
   const maxCascadeSteps = Math.max(32, nodes.length * 4);
   for (let index = 0; index < queue.length; index += 1) {
-    if (index >= maxCascadeSteps) {
-      return { position: rounded, relocations: new Map<string, XYPosition>() };
-    }
+    if (index >= maxCascadeSteps) break;
     const area = queue[index];
     if (!area) continue;
     const currentArea = area.id ? boundsById.get(area.id) : undefined;
@@ -131,11 +159,14 @@ export function makeRoomForPosition(
       if (area.id === node.id) continue;
       const current = boundsById.get(node.id);
       if (!current || !placementOverlaps(area, current)) continue;
-      const y = area.y + area.h + NODE_VERTICAL_GAP;
-      if (y <= current.y) continue;
-      const next = { ...current, y, id: node.id };
+      let direction = directions.get(node.id);
+      if (!direction) {
+        direction = radialDirection(origin, placementNodeBounds(node));
+        directions.set(node.id, direction);
+      }
+      const next = { ...displaceRadially(area, current, direction), id: node.id };
       boundsById.set(node.id, next);
-      relocations.set(node.id, { x: next.x, y });
+      relocations.set(node.id, { x: next.x, y: next.y });
       queue.push(next);
     }
   }
@@ -152,7 +183,7 @@ export function makeRoomForMultiChildren(
   const sourceBounds = placementNodeBounds(source);
   const groupHeight = count * size.h + (count - 1) * NODE_VERTICAL_GAP;
   const groupOrigin = {
-    x: Math.round(sourceBounds.x + sourceBounds.w + 56),
+    x: Math.round(sourceBounds.x + sourceBounds.w + NODE_HORIZONTAL_GAP),
     y: Math.round(sourceBounds.y + sourceBounds.h / 2 - groupHeight / 2),
   };
   const { relocations } = makeRoomForPosition(groupOrigin, { w: size.w, h: groupHeight }, nodes.filter(node => node.id !== source.id));
@@ -169,7 +200,7 @@ export function makeRoomForChild(
   source: IdentifiedPlacementNode,
   size: PlacementSize,
   nodes: readonly IdentifiedPlacementNode[],
-  anchorY = 0,
+  anchorY?: number,
 ): ChildPlacement {
   return makeRoomForPosition(childDesiredPosition(source, size, anchorY), size, nodes.filter(node => node.id !== source.id));
 }

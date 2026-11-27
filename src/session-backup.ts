@@ -46,8 +46,8 @@ function decodeBase64(value: string): Uint8Array<ArrayBuffer> {
   return bytes;
 }
 
-export async function exportSessionBackup(session: Session, nodes: ConversationNode[], edges: SessionSnapshot['edges']): Promise<string> {
-  const snapshot = exportSessionSnapshot(session, nodes, edges);
+export async function exportSessionBackup(session: Session, nodes: ConversationNode[], edges: SessionSnapshot['edges'], conversationRootIds: readonly string[] = []): Promise<string> {
+  const snapshot = exportSessionSnapshot(session, nodes, edges, conversationRootIds);
   const references = assetReferences(nodes);
   const assets: BackupAsset[] = [];
   for (const [id, name] of references) {

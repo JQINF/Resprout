@@ -5,6 +5,7 @@ import { useReactFlow } from '@xyflow/react';
 import MarkdownContent from './Markdown.tsx';
 import NodeCard from './NodeCard.tsx';
 import PDFViewer from './PDFViewer.tsx';
+import { ThreadConversation } from './ConversationThreadNode.tsx';
 import { NodePinButton } from './NodePin.tsx';
 import { buildQuoteSelection, QuoteHighlight, QuotePopup, useQuoteHighlights } from './quote.tsx';
 import type { QuoteSelection } from './quote.tsx';
@@ -12,6 +13,7 @@ import { CHAIN_COLORS, chainColorIndex } from './chain-colors.ts';
 import { canCreateFollowupFrom } from './session.ts';
 import type { GenerationRunKind } from './session.ts';
 import { formatNodeTime } from './node-utils.ts';
+import { useNodeScrollPosition } from './use-node-scroll-position.ts';
 import { useStore } from './store.ts';
 
 async function copyText(text: string): Promise<boolean> {
@@ -60,6 +62,7 @@ export default function PinnedPanel() {
   const pinnedNodeId = useStore(state => state.pinnedNodeId);
   const node = useStore(state => state.nodes.find(item => item.id === pinnedNodeId));
   const width = useStore(state => state.pinnedPanelWidth);
+  const conversationRootIds = useStore(state => state.conversationRootIds);
   const setPinnedPanelWidth = useStore(state => state.setPinnedPanelWidth);
   const unpinNode = useStore(state => state.unpinNode);
   const askFromSelection = useStore(state => state.askFromSelection);
@@ -74,6 +77,8 @@ export default function PinnedPanel() {
   const viewportTick = useStore(state => state.pinnedDockTick);
 
   const isPdf = node?.data.role === 'reference';
+  const isThread = Boolean(node && conversationRootIds.includes(node.id));
+  useNodeScrollPosition(pinnedNodeId ?? '', contentRef, Boolean(pinnedNodeId && node && !isPdf && !isThread));
 
   useEffect(() => {
     if (pinnedNodeId && !node) unpinNode();
@@ -102,7 +107,7 @@ export default function PinnedPanel() {
     highlights: node?.data.highlights,
     content: node?.data.content ?? '',
     pending: node?.data.pending ?? false,
-    enabled: Boolean(pinnedNodeId) && !isPdf,
+    enabled: Boolean(pinnedNodeId) && !isPdf && !isThread,
     getNodeEl: () => panelRef.current,
     viewportTick,
   });
@@ -192,7 +197,7 @@ export default function PinnedPanel() {
   const data = node.data;
   const kindLabel = isPdf
     ? 'PDF 文档'
-    : `回答${data.model ? ` · ${data.model.modelId}` : ''}`;
+    : isThread ? '连续对话' : `回答${data.model ? ` · ${data.model.modelId}` : ''}`;
 
   const highlightChainOf = (highlightId: string) => {
     const edge = edges.find(item => item.data?.highlightId === highlightId);
@@ -204,15 +209,17 @@ export default function PinnedPanel() {
 
   return (
     <aside ref={panelRef} className="pinned-panel" style={{ width }} aria-label="已固定的卡片">
-      <header className="pinned-panel-head">
+      {!isThread && <header className="pinned-panel-head">
         <span className="node-kind">{kindLabel}</span>
         <NodePinButton pinned title="取消固定" onToggle={unpinNode} />
-      </header>
-      <div className="pinned-panel-body">
+      </header>}
+      <div className={`pinned-panel-body${isThread ? ' is-thread' : ''}`}>
         {isPdf ? (
           <NodeCard className="assistant pdf-card">
             <PDFViewer id={node.id} fileName={data.fileName ?? 'PDF 文档'} fileId={data.fileId} highlights={data.highlights} anchorRef={panelRef} />
           </NodeCard>
+        ) : isThread ? (
+          <ThreadConversation rootId={node.id} />
         ) : (
           <>
             <div ref={contentRef} className="pinned-answer-scroll nodrag nowheel" onMouseUp={handleContentMouseUp}>
@@ -264,6 +271,7 @@ export default function PinnedPanel() {
           key={`${quoteButton.textStart}:${quoteButton.text.length}`}
           className="pinned-quote-popup"
           style={{ left: quoteButton.screenLeft, top: quoteButton.screenTop }}
+          aboveTop={quoteButton.screenAboveTop}
           sourceText={quoteButton.sourceText}
           onSubmit={submitQuestion}
           onGenerateInteractive={generateSelectionInteractive}

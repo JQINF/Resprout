@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { CSSProperties, RefObject } from 'react';
 import { useReactFlow } from '@xyflow/react';
 import type { Viewport, XYPosition } from '@xyflow/react';
@@ -19,9 +19,11 @@ export type QuoteSelection = {
   /** 弹出层定位（节点局部 flow 坐标，需按节点当前屏幕位置换算）。 */
   left: number;
   top: number;
+  aboveTop: number;
   /** 弹出层定位（屏幕像素，fixed 定位直接使用，用于固定面板）。 */
   screenLeft: number;
   screenTop: number;
+  screenAboveTop: number;
   /** 内容区局部坐标的选区预览框。 */
   boxes: RectBox[];
 };
@@ -169,6 +171,7 @@ export function QuoteHighlight({ boxes = [], soft }: { boxes?: RectBox[]; soft?:
 type UseQuoteHighlightsOptions = {
   nodeId: string;
   contentRef: RefObject<HTMLElement | null>;
+  clipRef?: RefObject<HTMLElement | null>;
   highlights?: Highlight[];
   content: string;
   pending: boolean;
@@ -180,7 +183,7 @@ type UseQuoteHighlightsOptions = {
   viewportTick?: number;
 };
 
-export function useQuoteHighlights({ nodeId, contentRef, highlights = [], content, pending, enabled, getNodeEl, viewportTick = 0 }: UseQuoteHighlightsOptions): Record<string, RectBox[]> {
+export function useQuoteHighlights({ nodeId, contentRef, clipRef, highlights = [], content, pending, enabled, getNodeEl, viewportTick = 0 }: UseQuoteHighlightsOptions): Record<string, RectBox[]> {
   const getViewport = useReactFlow().getViewport;
   const [measureTick, setMeasureTick] = useState(0);
   const [highlightBoxes, setHighlightBoxes] = useState<Record<string, RectBox[]>>({});
@@ -202,11 +205,12 @@ export function useQuoteHighlights({ nodeId, contentRef, highlights = [], conten
     contentEl.addEventListener('scroll', onScroll, { passive: true });
     const observer = new ResizeObserver(bump);
     observer.observe(contentEl);
+    if (clipRef?.current) observer.observe(clipRef.current);
     return () => {
       contentEl.removeEventListener('scroll', onScroll);
       observer.disconnect();
     };
-  }, [contentRef, enabled]);
+  }, [contentRef, enabled, clipRef]);
 
   useEffect(() => {
     const contentEl = contentRef.current;
@@ -233,8 +237,11 @@ export function useQuoteHighlights({ nodeId, contentRef, highlights = [], conten
       const offsetY = nodeRect ? (contentRect.top - nodeRect.top) / zoom : 0;
       const scrollW = contentEl.scrollWidth;
       const scrollH = contentEl.scrollHeight;
-      const visTop = scrollY + 6;
-      const visBottom = scrollY + contentEl.clientHeight - 6;
+      const clipRect = clipRef?.current?.getBoundingClientRect();
+      const visTop = clipRect ? Math.max(scrollY + 6, scrollY + (clipRect.top - contentRect.top) / contentScale + 6) : scrollY + 6;
+      const visBottom = clipRect
+        ? Math.min(scrollY + contentEl.clientHeight - 6, scrollY + (clipRect.bottom - contentRect.top) / contentScale - 6)
+        : scrollY + contentEl.clientHeight - 6;
       const boxes: Record<string, RectBox[]> = {};
       for (const highlight of highlights) {
         const sourceQuote = useStore.getState().edges.find(edge => edge.data?.highlightId === highlight.id)?.data?.quote ?? '';
@@ -280,7 +287,7 @@ export function useQuoteHighlights({ nodeId, contentRef, highlights = [], conten
     return () => {
       cancelled = true;
     };
-  }, [nodeId, content, pending, enabled, measureTick, measurementKey, viewportTick]);
+  }, [nodeId, content, pending, enabled, measureTick, measurementKey, viewportTick, clipRef]);
 
   return highlightBoxes;
 }
@@ -322,6 +329,7 @@ export function buildQuoteSelection({ eventTarget, contentEl, nodePosition, getV
     const point = screenToFlowPosition({ x: right, y: centerY });
     anchor = { x: point.x - nodePosition.x, y: point.y - nodePosition.y };
   }
+  const topClient = Math.min(...clientRects.map(rect => rect.y));
   const bottomClient = Math.max(...clientRects.map(rect => rect.y + rect.h));
   const toLocal = (rect: RectBox) => ({
     x: (rect.x - contentRect.left) / contentScale + scrollX,
@@ -332,6 +340,7 @@ export function buildQuoteSelection({ eventTarget, contentEl, nodePosition, getV
   const localRects = clientRects.map(toLocal);
   const firstLocal = localRects[0];
   if (!firstLocal) return null;
+  const topLocal = Math.min(...localRects.map(rect => rect.y));
   const bottomLocal = Math.max(...localRects.map(rect => rect.y + rect.h));
   const nodeEl = contentEl.closest('.react-flow__node');
   const nodeRect = nodeEl?.getBoundingClientRect();
@@ -345,8 +354,10 @@ export function buildQuoteSelection({ eventTarget, contentEl, nodePosition, getV
     anchor,
     left: offsetX + (popupLeft - scrollX),
     top: offsetY + (bottomLocal - scrollY) + 8 / zoom,
+    aboveTop: offsetY + (topLocal - scrollY) - 8 / zoom,
     screenLeft: Math.max(12, Math.min(first.x, window.innerWidth - 392)),
     screenTop: bottomClient + 8,
+    screenAboveTop: topClient - 8,
     boxes: localRects.map(rect => ({
       x: Math.max(1, rect.x - 2),
       y: Math.max(1, rect.y - 2),
@@ -358,15 +369,33 @@ export function buildQuoteSelection({ eventTarget, contentEl, nodePosition, getV
   return result;
 }
 
-export function quotePopupScreenStyle(nodeEl: Element | null, quote: Pick<QuoteSelection, 'left' | 'top'>, getViewport: () => Viewport): CSSProperties {
+type QuotePopupAnchor = Pick<QuoteSelection, 'left' | 'top' | 'aboveTop' | 'screenLeft' | 'screenTop' | 'screenAboveTop'>;
+
+export function quotePopupScreenStyle(nodeEl: Element | null, quote: QuotePopupAnchor, getViewport: () => Viewport): CSSProperties {
   if (!nodeEl) return {};
+  if (nodeEl.classList.contains('pinned-panel')) return { left: quote.screenLeft, top: quote.screenTop };
   const rect = nodeEl.getBoundingClientRect();
   const zoom = getViewport().zoom || 1;
   return { left: rect.left + quote.left * zoom, top: rect.top + quote.top * zoom };
 }
 
+export function quotePopupAboveScreenTop(nodeEl: Element | null, quote: QuotePopupAnchor, getViewport: () => Viewport): number {
+  if (!nodeEl) return 12;
+  if (nodeEl.classList.contains('pinned-panel')) return quote.screenAboveTop;
+  const rect = nodeEl.getBoundingClientRect();
+  const zoom = getViewport().zoom || 1;
+  return rect.top + quote.aboveTop * zoom;
+}
+
+export function quotePopupTop(belowTop: number, aboveTop: number, height: number, viewportHeight: number, margin = 12): number {
+  const fitsBelow = belowTop + height <= viewportHeight - margin;
+  const flippedTop = aboveTop - height;
+  return !fitsBelow && flippedTop >= margin ? flippedTop : belowTop;
+}
+
 type QuotePopupProps = {
   style?: CSSProperties;
+  aboveTop?: number;
   className?: string;
   sourceText: string;
   onSubmit(question: string, prompt?: string | null): void;
@@ -376,7 +405,25 @@ type QuotePopupProps = {
   copyLabel?: string;
 };
 
-export function QuotePopup({ style, className, sourceText, onSubmit, onGenerateInteractive, onGenerateMulti, onCopy, copyLabel = '复制文本' }: QuotePopupProps) {
+export function QuotePopup({ style, aboveTop, className, sourceText, onSubmit, onGenerateInteractive, onGenerateMulti, onCopy, copyLabel = '复制文本' }: QuotePopupProps) {
+  const popupRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const popup = popupRef.current;
+    const belowTop = typeof style?.top === 'number' ? style.top : Number.parseFloat(String(style?.top ?? ''));
+    if (!popup || aboveTop === undefined || !Number.isFinite(belowTop)) return;
+    const update = (): void => {
+      popup.style.top = `${belowTop}px`;
+      popup.style.top = `${quotePopupTop(belowTop, aboveTop, popup.offsetHeight, window.innerHeight)}px`;
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(popup);
+    window.addEventListener('resize', update);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', update);
+    };
+  }, [aboveTop, style?.top]);
   const quickActions = useStore(state => state.quickActions);
   const setQuickActions = useStore(state => state.setQuickActions);
   const [inputValue, setInputValue] = useState('');
@@ -418,6 +465,7 @@ export function QuotePopup({ style, className, sourceText, onSubmit, onGenerateI
 
   return (
     <div
+      ref={popupRef}
       className={`quote-popup nodrag nowheel${className ? ` ${className}` : ''}`}
       style={style}
       onMouseDown={event => {

@@ -12,11 +12,14 @@ import type {
   ToolResultMessage,
   Usage,
 } from '@earendil-works/pi-ai';
-import { modelStream } from './model-stream.ts';
+import { deepseekModels, modelStream } from './model-stream.ts';
+import { estimateContextTokens } from '@earendil-works/pi-ai/utils/estimate';
 import { resolveSearchAccess, type SearchAccess } from './provider-store.ts';
 import { runSearchTool, SEARCH_TOOLS, WEB_SEARCH_TOOLS, type SearchToolResult } from './web-search.ts';
 import { FETCH_TOOLS, messagesNeedFetch, runFetchTool } from './web-fetch.ts';
 import { ANSWER_SYSTEM_PROMPT } from './answer-discipline.ts';
+import { estimateTextTokens } from '../src/context-budget.ts';
+import type { DurableContextPlan } from '../src/chat-context.ts';
 
 export const SEARCH_SYSTEM_PROMPT = [
   '你已接入联网搜索能力，两个工具：',
@@ -35,6 +38,27 @@ export const FETCH_SYSTEM_PROMPT = [
 ].join('\n');
 
 type ModelStreamProvider = Parameters<typeof modelStream>[0];
+
+const MAX_TOOL_ROUNDS = 24;
+
+function contextWindowFor(provider: ModelStreamProvider, modelId: string): number {
+  return provider.kind === 'deepseek'
+    ? deepseekModels.getModel('deepseek', modelId)?.contextWindow ?? 128000
+    : provider.modelContexts?.[modelId] ?? 128000;
+}
+
+function conservativeContextTokens(messages: readonly Message[]): number {
+  return messages.reduce((total, message) => {
+    if (typeof message.content === 'string') return total + estimateTextTokens(message.content) + 4;
+    return total + message.content.reduce((messageTotal, block) => {
+      if (block.type === 'text') return messageTotal + estimateTextTokens(block.text);
+      if (block.type === 'thinking') return messageTotal + estimateTextTokens(block.thinking);
+      if (block.type === 'toolCall') return messageTotal + estimateTextTokens(block.name) + estimateTextTokens(JSON.stringify(block.arguments));
+      if (block.type === 'image') return messageTotal + 2000;
+      return messageTotal;
+    }, 4);
+  }, 0);
+}
 
 export interface AnswerUsage {
   input: number;
@@ -70,6 +94,7 @@ export interface ChatRequestOptions extends StreamAnswerOptions {
   durable?: boolean;
   parentRequestId?: string;
   conversationContent?: string;
+  contextPlan?: DurableContextPlan;
 }
 
 export interface StreamAnswerResult {
@@ -171,9 +196,15 @@ export async function streamAnswer({
   let thinking = '';
   let usage: AnswerUsage | null = null;
   let stopReason: StopReason = 'stop';
+  let toolRounds = 0;
 
-  // 工具轮次不设上限：读多少材料由模型自行判断，直到它不再调用工具为止。
   for (;;) {
+    const contextTokens = tools.length
+      ? Math.max(estimateContextTokens(messages).tokens, conservativeContextTokens(messages))
+      : 0;
+    if (contextTokens > contextWindowFor(provider, modelId) * 0.7) {
+      throw new Error('工具材料已达到模型上下文安全上限，无法继续读取。请缩小问题范围，或指定最需要查看的资料。');
+    }
     const systemPrompt = [context.systemPrompt, ANSWER_SYSTEM_PROMPT, toolPrompt]
       .filter((part): part is string => Boolean(part))
       .join('\n\n');
@@ -207,6 +238,10 @@ export async function streamAnswer({
     const calls = blocks.filter((block): block is ToolCall => block.type === 'toolCall');
     if (!calls.length) break;
     if (!tools.length) break;
+    if (toolRounds >= MAX_TOOL_ROUNDS) {
+      throw new Error(`工具调用已达到 ${MAX_TOOL_ROUNDS} 轮上限，未能完成回答。请缩小问题范围，或指定最需要查看的资料。`);
+    }
+    toolRounds += 1;
     for (const call of calls) {
       const name = call.name;
       await onEvent({ type: 'tool_call', name, arguments: call.arguments });

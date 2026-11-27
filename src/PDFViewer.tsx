@@ -8,6 +8,7 @@ import pdfWorker from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import './PDFNode.css';
 import { readPdfFile, savePdfFile } from './pdf-store.ts';
 import { buildQuickActionPrompt, saveQuickActions } from './quick-actions.ts';
+import { useNodeScrollPosition } from './use-node-scroll-position.ts';
 import type { QuickAction } from './quick-actions.ts';
 import type { Anchor, Highlight, PdfBox } from './session.ts';
 import { useStore } from './store.ts';
@@ -356,6 +357,7 @@ export default function PDFViewer({ id, fileName, fileId, highlights, anchorRef 
   const [actionsEditorOpen, setActionsEditorOpen] = useState(false);
   const [editingActionIndex, setEditingActionIndex] = useState(0);
   const viewportTick = useStore(state => state.pinnedDockTick);
+  useNodeScrollPosition(id, scrollRef, true, `${Boolean(pdfDocument && pageSize)}:${availableWidth}`);
 
   function finishSelection(): void {
     imageDragRef.current = null;

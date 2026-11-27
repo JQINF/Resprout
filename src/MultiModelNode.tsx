@@ -8,6 +8,7 @@ import type { QuickAction } from './quick-actions.ts';
 import { DEFAULT_MULTI_INTERACTIVE_SIZE, DEFAULT_MULTI_MODEL_SIZE, multiModelGenerationKind } from './session.ts';
 import type { ConversationNode, ModelSelection } from './session.ts';
 import { useStore } from './store.ts';
+import { useFocusOnVisible } from './use-focus-on-visible.ts';
 
 const LEGACY_MULTI_MODEL_SIZES = [
   { width: 380, height: 320 },
@@ -33,6 +34,7 @@ export default function MultiModelNode({ id, data, selected }: NodeProps<Convers
   const setNodeModels = useStore(state => state.setNodeModels);
   const generateMulti = useStore(state => state.generateMulti);
   const pickerRef = useRef<HTMLDetailsElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [actionsEditorOpen, setActionsEditorOpen] = useState(false);
   const [editingActionIndex, setEditingActionIndex] = useState(0);
@@ -41,6 +43,7 @@ export default function MultiModelNode({ id, data, selected }: NodeProps<Convers
   const hasContent = Boolean(data.content.trim());
   const kind = multiModelGenerationKind(data);
   const isInteractive = kind === 'interactive';
+  useFocusOnVisible(inputRef, !isInteractive);
   const defaultSize = isInteractive ? DEFAULT_MULTI_INTERACTIVE_SIZE : DEFAULT_MULTI_MODEL_SIZE;
   const generationDisabled = data.pending || selectedModels.length === 0 || (!isInteractive && !hasContent);
 
@@ -209,6 +212,7 @@ export default function MultiModelNode({ id, data, selected }: NodeProps<Convers
         )}
         {!isInteractive && (
         <textarea
+          ref={inputRef}
           className="nodrag nowheel nopan"
           aria-label="多模型回答内容"
           placeholder="输入要比较的问题"

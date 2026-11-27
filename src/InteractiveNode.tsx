@@ -18,6 +18,7 @@ import {
 import type { ConversationNode, ConversationNodeData } from './session.ts';
 import { formatNodeTime, styleDimension } from './node-utils.ts';
 import { useNodeResizeState } from './use-node-resize-state.ts';
+import { useNodeScrollPosition } from './use-node-scroll-position.ts';
 import { useStore } from './store.ts';
 
 function failureTitle(data: ConversationNodeData): string {
@@ -68,6 +69,7 @@ export default function InteractiveNode({ id, data, selected }: NodeProps<Conver
   const srcDoc = useMemo(() => buildInteractiveDocument(data.content), [data.content]);
   const previewDoc = useMemo(() => data.previewContent ? buildInteractiveDocument(data.previewContent) : '', [data.previewContent]);
   const frameRef = useRef<HTMLDivElement>(null);
+  const explanationRef = useRef<HTMLDivElement>(null);
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const [frameSize, setFrameSize] = useState({ width: 0, height: 0 });
   const [splitRatio, setSplitRatio] = useState(DEFAULT_INTERACTIVE_SPLIT_RATIO);
@@ -76,6 +78,7 @@ export default function InteractiveNode({ id, data, selected }: NodeProps<Conver
   // 错误条占位：按实际渲染高度补偿节点高度（封顶预算内），iframe 视口保持 3:2。
   const [errorBarHeight, setErrorBarHeight] = useState(0);
   const { resizing, onResizeStart, onResizeEnd } = useNodeResizeState();
+  useNodeScrollPosition(id, explanationRef);
   const topInset = frameError ? Math.min(64, Math.max(INTERACTIVE_ERROR_BAR_INSET, errorBarHeight)) : 0;
   const topInsetRef = useRef(topInset);
   topInsetRef.current = topInset;
@@ -292,7 +295,7 @@ export default function InteractiveNode({ id, data, selected }: NodeProps<Conver
             </section>
             <aside className="interactive-explanation nodrag nowheel">
               <div className="interactive-explanation-head">知识点说明</div>
-              <div className="interactive-explanation-content nowheel">
+              <div ref={explanationRef} className="interactive-explanation-content nowheel">
                 {data.explanation
                   ? <MarkdownContent content={data.explanation} />
                   : <span className={`interactive-explanation-empty${data.pending ? ' is-pending' : ''}`}>{data.pending ? '正在生成知识点说明…' : '暂无知识点说明'}</span>}

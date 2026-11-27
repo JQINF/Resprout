@@ -15,6 +15,7 @@ interface SelectProps {
   disabled?: boolean;
   placeholder?: string;
   variant?: 'field' | 'compact';
+  menuPlacement?: 'top' | 'bottom';
   onOpenChange?: (open: boolean) => void;
 }
 
@@ -26,6 +27,7 @@ export default function Select({
   disabled = false,
   placeholder = '请选择',
   variant = 'field',
+  menuPlacement,
   onOpenChange,
 }: SelectProps) {
   const rootRef = useRef<HTMLDivElement>(null);
@@ -75,7 +77,9 @@ export default function Select({
     if (closeTimer.current !== null) clearTimeout(closeTimer.current);
     closeTimer.current = null;
     setClosing(false);
-    if (variant === 'compact') {
+    if (menuPlacement) {
+      setPlacement(menuPlacement);
+    } else if (variant === 'compact') {
       setPlacement('top');
     } else {
       const rect = rootRef.current?.getBoundingClientRect();

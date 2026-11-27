@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type {
   CSSProperties,
   DragEvent as ReactDragEvent,
@@ -30,6 +30,8 @@ import MarkdownContent from './Markdown.tsx';
 import ProviderSettings from './Settings.tsx';
 import SessionHome from './Home.tsx';
 import MultiModelNode from './MultiModelNode.tsx';
+import ConversationThreadNode from './ConversationThreadNode.tsx';
+import { ModelSettingsContext } from './model-settings-context.ts';
 import NodeResizeCorners from './NodeResizeCorners.tsx';
 import SelectionFrame from './SelectionFrame.tsx';
 import NodeCard from './NodeCard.tsx';
@@ -40,7 +42,10 @@ import { NodePinButton } from './NodePin.tsx';
 import { formatNodeTime, styleDimension } from './node-utils.ts';
 import { tidyLayout } from './tidy-layout.ts';
 import { useNodeResizeState } from './use-node-resize-state.ts';
+import { useFocusOnVisible } from './use-focus-on-visible.ts';
+import { useNodeScrollPosition } from './use-node-scroll-position.ts';
 import { useFlowGraph, visibleLayoutGraph } from './use-flow-graph.ts';
+import { buildConversationThreads, conversationThreadId } from './conversation-thread.ts';
 import {
   canCreateFollowupFrom,
   createSession,
@@ -58,11 +63,11 @@ import { exportSessionBackup, importSessionBackup } from './session-backup.ts';
 import { buildBranchTrees, plainPreview } from './branch-manager.ts';
 import type { BranchMainlineItem, BranchSideItem, BranchTree } from './branch-manager.ts';
 import { readPdfFile } from './pdf-store.ts';
-import { buildQuoteSelection, quotePopupScreenStyle, QuoteHighlight, QuotePopup, useQuoteHighlights } from './quote.tsx';
+import { buildQuoteSelection, quotePopupAboveScreenTop, quotePopupScreenStyle, QuoteHighlight, QuotePopup, useQuoteHighlights } from './quote.tsx';
 import type { QuoteSelection } from './quote.tsx';
 import { CHAIN_COLORS, chainColorIndex } from './chain-colors.ts';
 import type { ChainColor } from './chain-colors.ts';
-import { cacheCurrentSession, cachedSession, useStore } from './store.ts';
+import { cacheCurrentSession, cachedSession, consumeManualNodeCreation, useStore } from './store.ts';
 import type {
   Anchor,
   ConversationEdgeData,
@@ -148,6 +153,7 @@ function QuoteViewportTracker({ onChange }: { onChange: () => void }) {
 }
 
 function ConversationNode({ id, data, selected, checkpoint = false }: ConversationNodeProps) {
+  const openModelSettings = useContext(ModelSettingsContext);
   const updateNodeContent = useStore(state => state.updateNodeContent);
   const sendMessage = useStore(state => state.sendMessage);
   const askFromSelection = useStore(state => state.askFromSelection);
@@ -262,13 +268,8 @@ function ConversationNode({ id, data, selected, checkpoint = false }: Conversati
     enabled: !pinned,
   });
 
-  useEffect(() => {
-    if (!editing) return;
-    const input = questionInputRef.current;
-    if (!input) return;
-    input.focus();
-    input.setSelectionRange(input.value.length, input.value.length);
-  }, [editing]);
+  useFocusOnVisible(questionInputRef, editing);
+  useNodeScrollPosition(id, contentRef, isAssistant && !pinned);
 
   useEffect(() => () => {
     clearTimer(questionHoverTimer);
@@ -571,6 +572,7 @@ function ConversationNode({ id, data, selected, checkpoint = false }: Conversati
               <QuotePopup
                 key={`${quoteButton.textStart}:${quoteButton.text.length}`}
                 style={quotePopupStyle()}
+                aboveTop={quotePopupAboveScreenTop(nodeRootEl, quoteButton, getViewport)}
                 sourceText={quoteButton.sourceText}
                 onSubmit={submitQuestion}
                 onGenerateInteractive={generateSelectionInteractive}
@@ -595,13 +597,16 @@ function ConversationNode({ id, data, selected, checkpoint = false }: Conversati
                 aria-label="节点内容"
                 value={data.content}
                 readOnly={data.pending}
-                autoFocus={editing || Boolean(data.autoFocus)}
                 placeholder={data.nodeType === 'interactive' ? '输入互动要求' : '输入问题'}
                 onChange={event => updateNodeContent(id, event.target.value)}
                 onBlur={() => setEditing(false)}
                 onKeyDown={event => {
                   if (data.pending || event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return;
                   event.preventDefault();
+                  if (data.content.trim() && !selectedModel) {
+                    openModelSettings();
+                    return;
+                  }
                   setEditing(false);
                   if (isEdgeQuestion) setQuestionDraft(false);
                   if (data.nodeType === 'interactive') void generateInteractiveFromRequest(id);
@@ -637,7 +642,7 @@ function ConversationNode({ id, data, selected, checkpoint = false }: Conversati
         </NodeCard>
         <div className="node-footer">
           <span className="node-time">{formatNodeTime(data.createdAt)}</span>
-          {isEdgeQuestion && !questionDraft && (
+           {isEdgeQuestion && !questionDraft && (
             <button
               type="button"
               className="node-copy nodrag"
@@ -682,6 +687,14 @@ function ConversationNode({ id, data, selected, checkpoint = false }: Conversati
 
 const ARROW_LENGTH = 13;
 const ARROW_WIDTH = 11;
+
+function horizontalThreadPath(sx: number, sy: number, tx: number, ty: number): string {
+  const dx = tx - sx;
+  if (Math.abs(dx) < 1) return `M ${sx},${sy} L ${tx},${ty}`;
+  const direction = dx >= 0 ? 1 : -1;
+  const offset = Math.max(32, Math.min(180, Math.abs(dx) * 0.45));
+  return `M ${sx},${sy} C ${sx + direction * offset},${sy} ${tx - direction * offset},${ty} ${tx},${ty}`;
+}
 
 function trimPathWithArrow(rawPath: string): { path: string; arrow: string | null } {
   const match = rawPath.match(/M\s*(-?[\d.]+),(-?[\d.]+)\s*C\s*(-?[\d.]+),(-?[\d.]+)\s*(-?[\d.]+),(-?[\d.]+)\s*(-?[\d.]+),(-?[\d.]+)/);
@@ -734,7 +747,8 @@ type ThinkingEdgeProps = {
 };
 
 function ThinkingEdge({ id, source, sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition, data, selected }: ThinkingEdgeProps) {
-  const sourceNode = useStore(state => state.nodes.find(node => node.id === source));
+  const sourceNode = useStore(state => state.nodes.find(node => node.id === (data?.threadRootId ?? data?.sourceMessageId ?? source)));
+  const highlightNode = useStore(state => state.nodes.find(node => node.id === (data?.sourceMessageId ?? source)));
   const edges = useStore(state => state.edges);
   const selfEdge = edges.find(edge => edge.id === id);
   const checkpointNode = useStore(state => data?.checkpoint ? state.nodes.find(node => node.id === selfEdge?.source) : null);
@@ -751,11 +765,11 @@ function ThinkingEdge({ id, source, sourceX, sourceY, targetX, targetY, sourcePo
     : isProbe
       ? { stroke: '#9db8a4', strokeDasharray: '7 5' }
       : undefined;
-  const liveAnchor = sourceNode?.data.highlights?.find(highlight => highlight.id === data?.highlightId)?.anchor;
+  const liveAnchor = highlightNode?.data.highlights?.find(highlight => highlight.id === data?.highlightId)?.anchor;
   const anchor = liveAnchor ?? data?.anchor ?? null;
   const startX = anchor && sourceNode ? sourceNode.position.x + anchor.x : sourceX;
   const startY = anchor && sourceNode ? sourceNode.position.y + anchor.y : sourceY;
-  const [rawPath, labelX, labelY] = getBezierPath({
+  const [defaultRawPath, defaultLabelX, defaultLabelY] = getBezierPath({
     sourceX: startX,
     sourceY: startY,
     targetX,
@@ -763,6 +777,9 @@ function ThinkingEdge({ id, source, sourceX, sourceY, targetX, targetY, sourcePo
     sourcePosition: anchor && sourceNode ? Position.Right : sourcePosition,
     targetPosition,
   });
+  const rawPath = data?.threadRootId ? horizontalThreadPath(startX, startY, targetX, targetY) : defaultRawPath;
+  const labelX = data?.threadRootId ? (startX + targetX) / 2 : defaultLabelX;
+  const labelY = data?.threadRootId ? (startY + targetY) / 2 : defaultLabelY;
   const { path, arrow } = trimPathWithArrow(rawPath);
 
   return (
@@ -808,7 +825,7 @@ function InteractiveNodeLoader(props: NodeProps<ConversationFlowNode>) {
   return <Suspense fallback={<NodeLoading label="正在加载交互解释…" />}><InteractiveNode {...props} /></Suspense>;
 }
 
-const nodeTypes: NodeTypes = { conversation: ConversationNode, interactive: InteractiveNodeLoader, pdf: PDFNodeLoader, image: ImageNode, multi: MultiModelNode };
+const nodeTypes: NodeTypes = { conversation: ConversationNode, interactive: InteractiveNodeLoader, pdf: PDFNodeLoader, image: ImageNode, multi: MultiModelNode, thread: ConversationThreadNode };
 const edgeTypes: EdgeTypes = { thinking: ThinkingEdge };
 
 function canvasNodeSize(node: SizedNode): { width: number; height: number } {
@@ -842,10 +859,11 @@ function saveCanvasViewport(sessionId: string, viewport: Viewport): void {
   } catch {}
 }
 
-function Canvas({ onMessage }: { onMessage: (message: string) => void }) {
+function Canvas({ onMessage, onOpenSettings }: { onMessage: (message: string) => void; onOpenSettings: () => void }) {
   const nodes = useStore(state => state.nodes);
   const edges = useStore(state => state.edges);
   const sessionId = useStore(state => state.session.id);
+  const conversationRootIds = useStore(state => state.conversationRootIds);
   const [initialViewport] = useState(() => readCanvasViewport(sessionId));
   const { flowNodes, flowEdges } = useFlowGraph(nodes, edges);
   const nodeDragging = nodes.some(node => node.dragging);
@@ -977,11 +995,30 @@ function Canvas({ onMessage }: { onMessage: (message: string) => void }) {
     const initialLoad = previousNodeIds.current.size === 0;
     const initialFitAll = initialLoad && currentNodes.length > 1;
     const addedNodes = currentNodes.filter(node => !previousNodeIds.current.has(node.id));
+    let manualAddition = false;
+    for (const node of addedNodes) manualAddition = consumeManualNodeCreation(node.id) || manualAddition;
     previousNodeIds.current = new Set(currentNodes.map(node => node.id));
     if (!addedNodes.length || (initialLoad && initialViewport)) return;
+    if (!initialFitAll && manualAddition) return;
     const latest = addedNodes[addedNodes.length - 1];
     if (!latest) return;
-    const focusIds = new Set([latest.id]);
+    const layoutNodes = visibleLayoutGraph(currentNodes, currentEdges, null, conversationRootIds).nodes;
+    const latestLayout = layoutNodes.find(node => node.id === latest.id)
+      ?? layoutNodes.find(node => node.data.threadMessageIds?.includes(latest.id));
+    const positionedLatest = latestLayout ?? latest;
+    const hostBounds = canvasHostRef.current?.getBoundingClientRect();
+    if (!initialFitAll && hostBounds) {
+      const viewport = getViewport();
+      const size = canvasNodeSize(positionedLatest);
+      const left = hostBounds.left + viewport.x + positionedLatest.position.x * viewport.zoom;
+      const top = hostBounds.top + viewport.y + positionedLatest.position.y * viewport.zoom;
+      const right = left + size.width * viewport.zoom;
+      const bottom = top + size.height * viewport.zoom;
+      const margin = 24;
+      if (left >= hostBounds.left + margin && top >= hostBounds.top + margin
+        && right <= hostBounds.right - margin && bottom <= hostBounds.bottom - margin) return;
+    }
+    const focusIds = new Set([positionedLatest.id]);
     const parentEdge = currentEdges.find(edge => edge.target === latest.id);
     if (parentEdge) {
       focusIds.add(parentEdge.source);
@@ -996,9 +1033,9 @@ function Canvas({ onMessage }: { onMessage: (message: string) => void }) {
         if (sourceEdge) focusIds.add(sourceEdge.source);
       }
     }
-    const visibleIds = new Set(visibleLayoutGraph(currentNodes, currentEdges).nodes.map(node => node.id));
-    const focusNodes = (initialFitAll ? currentNodes.map(node => ({ id: node.id })) : Array.from(focusIds, id => ({ id })))
-      .filter(node => visibleIds.has(node.id));
+    const mappedFocusIds = new Set(Array.from(focusIds, id => layoutNodes.find(node => node.id === id)
+      ?? layoutNodes.find(node => node.data.threadMessageIds?.includes(id))).filter(node => node).map(node => node!.id));
+    const focusNodes = (initialFitAll ? layoutNodes.map(node => ({ id: node.id })) : Array.from(mappedFocusIds, id => ({ id })));
     if (!focusNodes.length) return;
     requestAnimationFrame(() => fitView({
       nodes: focusNodes,
@@ -1006,7 +1043,7 @@ function Canvas({ onMessage }: { onMessage: (message: string) => void }) {
       duration: 250,
       maxZoom: 1,
     }));
-  }, [nodeIdsKey, fitView, initialViewport]);
+  }, [nodeIdsKey, fitView, getViewport, initialViewport, conversationRootIds]);
 
   useOnViewportChange({
     onChange: ({ zoom }) => {
@@ -1150,6 +1187,7 @@ function Canvas({ onMessage }: { onMessage: (message: string) => void }) {
       }}
       onDrop={dropPdfs}
     >
+      <ModelSettingsContext.Provider value={onOpenSettings}>
       <ReactFlow
         nodes={flowNodes}
         edges={flowEdges}
@@ -1173,7 +1211,9 @@ function Canvas({ onMessage }: { onMessage: (message: string) => void }) {
           if (connectionState.isValid || connectionState.toNode || connectionState.toHandle) return;
           const sourceId = connectionState.fromNode?.id;
           if (!sourceId || connectionState.fromHandle?.type !== 'source') return;
-          const sourceNode = useStore.getState().nodes.find(node => node.id === sourceId);
+          const state = useStore.getState();
+          const thread = buildConversationThreads(state.nodes, state.edges, state.conversationRootIds).find(item => item.id === sourceId);
+          const sourceNode = state.nodes.find(node => node.id === (thread?.tailId ?? sourceId));
           if (!sourceNode) return;
           if (!canCreateFollowupFrom(sourceNode)) {
             onMessage('请先完善上游内容，再创建追问或交互');
@@ -1183,7 +1223,7 @@ function Canvas({ onMessage }: { onMessage: (message: string) => void }) {
           if (!pointer) return;
           const flowPosition = screenToFlowPosition({ x: pointer.clientX, y: pointer.clientY });
           setConnectionMenu({
-            sourceId,
+            sourceId: thread?.tailId ?? sourceId,
             sourceHandle: connectionState.fromHandle?.id ?? null,
             flowPosition,
             left: Math.max(8, Math.min(pointer.clientX, window.innerWidth - 200)),
@@ -1220,6 +1260,7 @@ function Canvas({ onMessage }: { onMessage: (message: string) => void }) {
         <MiniMap position="bottom-right" pannable zoomable />
         <SelectionFrame nodes={flowNodes} getSize={canvasNodeSize} onGestureChange={setSelectionGesture} />
       </ReactFlow>
+      </ModelSettingsContext.Provider>
       <PinnedPanel />
       {pdfDropActive && (
         <div className="pdf-drop-overlay" aria-hidden="true">
@@ -1247,24 +1288,44 @@ function Canvas({ onMessage }: { onMessage: (message: string) => void }) {
           <button
             type="button"
             role="menuitem"
-            onClick={() => {
-              useStore.getState().addNode(createNodeMenu.flowPosition);
+            onClick={event => {
+              const flowPosition = event.detail > 0
+                ? screenToFlowPosition({ x: event.clientX, y: event.clientY })
+                : createNodeMenu.flowPosition;
+              useStore.getState().addNode(flowPosition);
               setCreateNodeMenu(null);
             }}
           ><DockIcon name="plus" />新问题</button>
           <button
             type="button"
             role="menuitem"
-            onClick={() => {
-              useStore.getState().addMultiModelNode(createNodeMenu.flowPosition, null, null, 'answer');
+            onClick={event => {
+              const flowPosition = event.detail > 0
+                ? screenToFlowPosition({ x: event.clientX, y: event.clientY })
+                : createNodeMenu.flowPosition;
+              useStore.getState().createConversation(flowPosition);
+              setCreateNodeMenu(null);
+            }}
+          ><DockIcon name="user" />对话</button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={event => {
+              const flowPosition = event.detail > 0
+                ? screenToFlowPosition({ x: event.clientX, y: event.clientY })
+                : createNodeMenu.flowPosition;
+              useStore.getState().addMultiModelNode(flowPosition, null, null, 'answer');
               setCreateNodeMenu(null);
             }}
           ><DockIcon name="nodes" />多模型回答</button>
           <button
             type="button"
             role="menuitem"
-            onClick={() => {
-              useStore.getState().addMultiModelNode(createNodeMenu.flowPosition, null, null, 'interactive');
+            onClick={event => {
+              const flowPosition = event.detail > 0
+                ? screenToFlowPosition({ x: event.clientX, y: event.clientY })
+                : createNodeMenu.flowPosition;
+              useStore.getState().addMultiModelNode(flowPosition, null, null, 'interactive');
               setCreateNodeMenu(null);
             }}
           ><DockIcon name="nodes" />多模型交互</button>
@@ -1286,6 +1347,14 @@ function Canvas({ onMessage }: { onMessage: (message: string) => void }) {
               setConnectionMenu(null);
             }}
           ><DockIcon name="plus" />追问</button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              useStore.getState().createConversation(connectionMenu.flowPosition, connectionMenu.sourceId, connectionMenu.sourceHandle);
+              setConnectionMenu(null);
+            }}
+          ><DockIcon name="user" />对话</button>
           <button
             type="button"
             role="menuitem"
@@ -1614,12 +1683,14 @@ function Workspace({ onHome }: { onHome: () => void }) {
   const countButton = useRef<HTMLButtonElement>(null);
   const [message, setMessage] = useState('画布已就绪');
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const openSettings = useCallback(() => setSettingsOpen(true), []);
   const [backupMenu, setBackupMenu] = useState<BackupMenu | null>(null);
   const [nodeMenu, setNodeMenu] = useState<NodeMenu | null>(null);
   const [mainlineChoices, setMainlineChoices] = useState<Record<string, string>>({});
   const session = useStore(state => state.session);
   const nodes = useStore(state => state.nodes);
   const edges = useStore(state => state.edges);
+  const conversationRootIds = useStore(state => state.conversationRootIds);
   const pinnedNodeId = useStore(state => state.pinnedNodeId);
   const loadProviders = useStore(state => state.loadProviders);
   const webSearchEnabled = useStore(state => state.webSearchEnabled);
@@ -1681,7 +1752,7 @@ function Workspace({ onHome }: { onHome: () => void }) {
       }
     }
     if (!nodes.length && !await hasSessionRecord(current.session.id)) return;
-    await saveSessionSnapshot(exportSessionSnapshot(current.session, nodes, current.edges));
+    await saveSessionSnapshot(exportSessionSnapshot(current.session, nodes, current.edges, current.conversationRootIds));
   }, []);
   const saveWasBlocked = useRef(false);
 
@@ -1814,19 +1885,27 @@ function Workspace({ onHome }: { onHome: () => void }) {
       ? edges.find(edge => edge.source === id && nodes.find(item => item.id === edge.target)?.data.role === 'assistant')
       : null;
     const targetId = answer?.target ?? id;
-    if (!visibleLayoutGraph(nodes, edges, pinnedNodeId).nodes.some(item => item.id === targetId)) return;
-    fitView({ nodes: [{ id: targetId }], padding: 0.5, duration: 260, maxZoom: 1.15 });
+    const layoutNodes = visibleLayoutGraph(nodes, edges, pinnedNodeId, conversationRootIds).nodes;
+    const target = layoutNodes.find(item => item.id === targetId)
+      ?? layoutNodes.find(item => item.data.threadMessageIds?.includes(targetId));
+    if (!target) return;
+    fitView({ nodes: [{ id: target.id }], padding: 0.5, duration: 260, maxZoom: 1.15 });
+    if (target.data.threadRootId) {
+      window.dispatchEvent(new CustomEvent('resprout:reveal-thread-message', {
+        detail: { rootId: target.data.threadRootId, messageId: targetId },
+      }));
+    }
   }
 
   function fitCanvas() {
-    const layoutNodes = visibleLayoutGraph(nodes, edges, pinnedNodeId).nodes;
+    const layoutNodes = visibleLayoutGraph(nodes, edges, pinnedNodeId, conversationRootIds).nodes;
     const targetNodes = pinnedNodeId ? layoutNodes.filter(node => node.id !== pinnedNodeId) : layoutNodes;
     if (!targetNodes.length) return;
     fitView({ nodes: targetNodes.map(node => ({ id: node.id })), padding: 0.12, duration: 220 });
   }
 
   function arrangeLayout() {
-    const layoutGraph = visibleLayoutGraph(nodes, edges, pinnedNodeId);
+    const layoutGraph = visibleLayoutGraph(nodes, edges, pinnedNodeId, conversationRootIds);
     const graphNodes = pinnedNodeId ? layoutGraph.nodes.filter(node => node.id !== pinnedNodeId) : layoutGraph.nodes;
     const graphEdges = pinnedNodeId ? layoutGraph.edges.filter(edge => edge.source !== pinnedNodeId && edge.target !== pinnedNodeId) : layoutGraph.edges;
     const selected = graphNodes.filter(node => node.selected);
@@ -1847,7 +1926,7 @@ function Workspace({ onHome }: { onHome: () => void }) {
       const offsetY = minY - (Number.isFinite(tidyMinY) ? tidyMinY : 0);
       useStore.setState({
         nodes: nodes.map(node => {
-          const tidiedNode = byId.get(node.id);
+          const tidiedNode = byId.get(node.id) ?? byId.get(conversationThreadId(node.id));
           return ids.has(node.id) && tidiedNode
             ? { ...node, position: { x: tidiedNode.position.x + offsetX, y: tidiedNode.position.y + offsetY } }
             : node;
@@ -1866,7 +1945,7 @@ function Workspace({ onHome }: { onHome: () => void }) {
     const byId = new Map(tidied.map(node => [node.id, node]));
     useStore.setState({
       nodes: nodes.map(node => {
-        const tidiedNode = byId.get(node.id);
+        const tidiedNode = byId.get(node.id) ?? byId.get(conversationThreadId(node.id));
         return tidiedNode ? { ...node, position: tidiedNode.position } : node;
       }),
     });
@@ -1877,7 +1956,7 @@ function Workspace({ onHome }: { onHome: () => void }) {
 
   async function save() {
     try {
-      const json = await exportSessionBackup(useStore.getState().session, nodes, edges);
+      const json = await exportSessionBackup(useStore.getState().session, nodes, edges, conversationRootIds);
       const url = URL.createObjectURL(new Blob([json], { type: 'application/json' }));
       const link = document.createElement('a');
       link.href = url;
@@ -1909,7 +1988,7 @@ function Workspace({ onHome }: { onHome: () => void }) {
   return (
     <div className="app-shell">
       <main className="canvas-wrap">
-        <Canvas key={session.id} onMessage={setMessage} />
+        <Canvas key={session.id} onMessage={setMessage} onOpenSettings={openSettings} />
         {nodes.length === 0 && (
           <div className="empty-state">
             <span>让想法从这里生长</span>
@@ -1963,7 +2042,7 @@ function Workspace({ onHome }: { onHome: () => void }) {
           onClick={toggleBackupMenu}
         ><DockIcon name="backup" /><span className="dock-label">备份</span></button>
         <button type="button" onClick={() => void goHome()} aria-label="会话主页" title="会话主页"><DockIcon name="home" /><span className="dock-label">主页</span></button>
-        <button type="button" onClick={() => setSettingsOpen(true)} aria-label="模型设置" title="模型设置"><DockIcon name="settings" /><span className="dock-label">设置</span></button>
+        <button type="button" onClick={openSettings} aria-label="模型设置" title="模型设置"><DockIcon name="settings" /><span className="dock-label">设置</span></button>
         <input ref={fileInput} hidden type="file" accept=".json,application/json" onChange={event => {
           const file = event.target.files?.[0];
           if (file) void open(file);

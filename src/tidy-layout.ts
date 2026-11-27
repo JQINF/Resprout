@@ -1,5 +1,5 @@
 import type { XYPosition } from '@xyflow/react';
-import { DEFAULT_ANSWER_SIZE, DEFAULT_INTERACTIVE_SIZE, DEFAULT_MULTI_INTERACTIVE_SIZE, DEFAULT_MULTI_MODEL_SIZE, NODE_VERTICAL_GAP, multiModelGenerationKind } from './session.ts';
+import { DEFAULT_ANSWER_SIZE, DEFAULT_INTERACTIVE_SIZE, DEFAULT_MULTI_INTERACTIVE_SIZE, DEFAULT_MULTI_MODEL_SIZE, NODE_HORIZONTAL_GAP, NODE_VERTICAL_GAP, multiModelGenerationKind } from './session.ts';
 import type { ConversationEdge, ConversationNode } from './session.ts';
 import { styleDimension } from './node-utils.ts';
 
@@ -63,7 +63,7 @@ export function tidyLayout<T extends ConversationNode>(nodes: T[], edges: Conver
       height: Math.max(60, Math.round(node.measured?.height ?? styleDimension(node.style?.height) ?? fallbackHeight)),
     });
   }
-  const gapX = 72;
+  const gapX = NODE_HORIZONTAL_GAP;
   const gapY = NODE_VERTICAL_GAP;
   const rootGapY = 48;
 

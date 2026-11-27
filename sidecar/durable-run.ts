@@ -1,6 +1,9 @@
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
 import type { JsonRepresentation, JsonValue } from '@earendil-works/chord/json';
 import {
+  configure,
+  ConversationBusy,
+  defineDoc,
   createRegistry,
   defineDocFamily,
   defineExtension,
@@ -11,7 +14,6 @@ import {
 } from '@earendil-works/pi-durable';
 import type {
   AgentChange,
-  CompactionSettings,
   Conversation,
   ConversationId,
   ConversationWatch,
@@ -29,6 +31,7 @@ import type {
 import { openNodeJsonlStorage } from '@earendil-works/pi-durable/storage/jsonl/node';
 import type { JsonlStorage } from '@earendil-works/pi-durable/storage/jsonl/node';
 import { resolve } from 'node:path';
+import { createHash } from 'node:crypto';
 import type { AssistantMessage, Message, Models, StopReason } from '@earendil-works/pi-ai';
 import { createProviderModels, deepseekModels, QUICK_ACTION_SYSTEM_PROMPT } from './model-stream.ts';
 import { SEARCH_SYSTEM_PROMPT, FETCH_SYSTEM_PROMPT, streamAnswer } from './agent-loop.ts';
@@ -39,6 +42,8 @@ import { runSearchTool, WEB_SEARCH_TOOLS } from './web-search.ts';
 import { FETCH_TOOLS, messagesNeedFetch, runFetchTool } from './web-fetch.ts';
 import { ANSWER_SYSTEM_PROMPT } from './answer-discipline.ts';
 import { scanDocumentsAll } from './durable-pagination.ts';
+import { compactionForContextWindow } from './compaction-policy.ts';
+import type { DurableContextPlan } from '../src/chat-context.ts';
 
 const durableRoot = resolve(process.env.RESPROUT_CONFIG_DIR ?? '.resprout', 'durable');
 
@@ -49,6 +54,7 @@ interface RunIndex extends JsonObject {
   conversationId: ConversationId | null;
   submissionId: SubmissionId | null;
   answerEntryId: EntryId | null;
+  contextKey: string | null;
 }
 
 interface AnswerTaskInput {
@@ -98,6 +104,7 @@ export interface DurableChatInput {
   webSearch?: boolean;
   parentRequestId?: string;
   conversationContent?: string;
+  contextPlan?: DurableContextPlan;
   onEvent: ChatEventListener;
 }
 
@@ -189,15 +196,18 @@ function emitWatchValue(requestId: string, state: ListenerState, live: LiveState
   }
 }
 
-async function attachWatch(requestId: string, conversation: Conversation): Promise<void> {
+async function attachWatch(requestId: string, conversation: Conversation, submissionId: SubmissionId): Promise<void> {
   const state = listeners.get(requestId);
   if (!state || state.watch) return;
   const watch = await conversation.watch(BACKGROUND_CONTEXT);
   state.watch = watch;
-  emitWatchValue(requestId, state, watch.value.docs['pi.live'] as LiveState | undefined);
+  const emitSubmission = (live: LiveState | undefined): void => {
+    if (live?.run?.inputs.includes(submissionId)) emitWatchValue(requestId, state, live);
+  };
+  emitSubmission(watch.value.docs['pi.live'] as LiveState | undefined);
   watch.start(async call => {
     if (call.kind === 'value') {
-      emitWatchValue(requestId, state, call.value.docs['pi.live'] as LiveState | undefined);
+      emitSubmission(call.value.docs['pi.live'] as LiveState | undefined);
     }
   });
 }
@@ -251,7 +261,18 @@ const RunIndexDoc = defineDocFamily({
     conversationId: null,
     submissionId: null,
     answerEntryId: null,
+    contextKey: null,
   }),
+  checkpointWhen: () => false,
+});
+
+const ConversationTipDoc = defineDoc({
+  kind: 'resprout.conversation-tip',
+  scope: 'conversation',
+  history: 'latest',
+  fork: 'initial',
+  version: 1,
+  initial: () => ({ requestId: '' }),
   checkpointWhen: () => false,
 });
 
@@ -407,14 +428,8 @@ function contextWindowFor(provider: ProviderConfig, modelId: string): number {
     : provider.modelContexts?.[modelId] ?? 128000;
 }
 
-function compactionFor(provider: ProviderConfig, modelId: string): CompactionSettings {
-  const contextWindow = contextWindowFor(provider, modelId);
-  return {
-    enabled: true,
-    reserveTokens: Math.max(1, Math.floor(contextWindow * 0.15)),
-    keepRecentTokens: Math.max(1, Math.floor(contextWindow * 0.35)),
-    backgroundTokens: Math.max(1, Math.floor(contextWindow * 0.2)),
-  };
+function compactionFor(provider: ProviderConfig, modelId: string) {
+  return compactionForContextWindow(contextWindowFor(provider, modelId));
 }
 
 export function agentFor(
@@ -443,66 +458,61 @@ export function agentFor(
   };
 }
 
-async function createConversation(
+async function reusableParent(
   harness: HarnessInstance,
   input: DurableChatInput,
-): Promise<Conversation | null> {
-  const { provider, modelId, sessionId, parentRequestId, quickAction = false, webSearch = false } = input;
-  const agent = agentFor(provider, modelId, quickAction, webSearch, messagesNeedFetch(input.messages));
-  if (!parentRequestId) {
-    return harness.createConversation({ ownership: { kind: 'ownerless' }, agent }, BACKGROUND_CONTEXT);
-  }
+): Promise<{ conversation: Conversation; answerEntryId: EntryId } | null> {
+  const { sessionId, parentRequestId, contextPlan } = input;
+  if (!parentRequestId || (contextPlan && !contextPlan.parent)) return null;
   const parentIndex = await harness.snapshot(RunIndexDoc, `${sessionId}:${parentRequestId}`, BACKGROUND_CONTEXT);
-  if (!parentIndex?.conversationId || !parentIndex.answerEntryId) return null;
-  const parent = await harness.conversation(parentIndex.conversationId, BACKGROUND_CONTEXT);
-  if (!parent) return null;
-  return parent.fork(parentIndex.answerEntryId, { ownership: { kind: 'ownerless' }, agent }, BACKGROUND_CONTEXT);
+  if (!parentIndex?.conversationId) return null;
+  if (contextPlan?.parent && parentIndex.contextKey !== contextPlan.parent.contextKey) return null;
+  const conversation = await harness.conversation(parentIndex.conversationId, BACKGROUND_CONTEXT);
+  if (!conversation) return null;
+  let answerEntryId = parentIndex.answerEntryId;
+  if (!answerEntryId && parentIndex.submissionId) {
+    const submission = await harness.submission(parentIndex.submissionId, BACKGROUND_CONTEXT);
+    const record = await submission?.status(BACKGROUND_CONTEXT);
+    if (record?.status === 'done') answerEntryId = record.answer ?? null;
+  }
+  if (!answerEntryId) return null;
+  if (contextPlan?.parent) {
+    const answer = await answerMessage(conversation, answerEntryId);
+    if (!answer) return null;
+    const key = createHash('sha256').update(messageParts(answer).text.trim()).digest('hex');
+    if (key !== contextPlan.parent.answerKey) return null;
+  }
+  return { conversation, answerEntryId };
 }
 
-function inputContent(input: DurableChatInput): UserInput {
-  if (input.conversationContent) return input.conversationContent;
-  const latest = input.messages.findLast(message => message.role === 'user');
-  if (!latest) throw new Error('没有可提交的用户问题');
-  return latest.content;
+function rebuildInput(input: DurableChatInput): { history: Message[]; content: UserInput } {
+  const lastUser = input.messages.findLastIndex(message => message.role === 'user');
+  if (lastUser < 0) throw new Error('没有可提交的用户问题');
+  const start = Math.min(input.contextPlan?.inputStart ?? lastUser, lastUser);
+  const turn = input.messages.slice(start, lastUser + 1).filter(message => message.role === 'user');
+  if (turn.length === 1) return { history: input.messages.slice(0, start), content: turn[0]!.content };
+  const content = turn.flatMap(message => typeof message.content === 'string'
+    ? [{ type: 'text' as const, text: message.content }]
+    : message.content);
+  return { history: input.messages.slice(0, start), content };
+}
+
+async function answerMessage(conversation: Conversation, answerEntryId: EntryId) {
+  const { items } = await conversation.entries(
+    { minEntryId: answerEntryId, maxEntryId: answerEntryId }, 1, undefined, BACKGROUND_CONTEXT,
+  );
+  return items[0]?.model?.find(message => message.role === 'assistant');
 }
 
 async function readAnswer(conversation: Conversation, answerEntryId: EntryId): Promise<AnswerResult> {
-  const view = await conversation.context(BACKGROUND_CONTEXT);
-  const entry = view.entries.find(item => item.id === answerEntryId);
-  const message = entry?.model?.find(item => item.role === 'assistant');
+  const message = await answerMessage(conversation, answerEntryId);
   if (!message) throw new Error('会话中没有找到已完成的回答');
   const parts = messageParts(message);
   return { ...parts, stopReason: message.stopReason, usage: message.usage };
 }
 
-async function compactIfNeeded(
-  harness: HarnessInstance,
-  conversation: Conversation,
-  provider: ProviderConfig,
-  modelId: string,
-  result: AnswerResult,
-): Promise<void> {
-  const contextWindow = contextWindowFor(provider, modelId);
-  if (!result.usage || result.usage.totalTokens <= contextWindow * 0.65) return;
-  const view = await conversation.context(BACKGROUND_CONTEXT);
-  if (view.entries.some(entry => entry.kind === 'pi.compaction')) return;
-  try {
-    const taskId = await conversation.compact(
-      '保留当前学习目标、关键事实、公式、代码和未解决的问题，删除重复内容。',
-      BACKGROUND_CONTEXT,
-    );
-    const settled = await harness.waitForTask(taskId, BACKGROUND_CONTEXT);
-    if (settled.state.outcome.status !== 'completed') return;
-    const submissionId = settled.state.outcome.result.submissionId;
-    if (submissionId !== undefined) {
-      const submission = await harness.submission(submissionId, BACKGROUND_CONTEXT);
-      await submission?.wait(BACKGROUND_CONTEXT);
-    }
-  } catch {}
-}
-
 async function submitConversationAnswer(input: DurableChatInput): Promise<AnswerResult> {
-  const { provider, sessionId, requestId } = input;
+  const { provider, sessionId, requestId, contextPlan, parentRequestId } = input;
   const { harness } = await getHarness(provider);
   const indexKey = `${sessionId}:${requestId}`;
   const existing = await harness.snapshot(RunIndexDoc, indexKey, BACKGROUND_CONTEXT);
@@ -516,42 +526,67 @@ async function submitConversationAnswer(input: DurableChatInput): Promise<Answer
     input.webSearch ?? false,
   );
 
-  let conversation: Conversation | undefined;
-  if (existing?.conversationId) {
-    conversation = await harness.conversation(existing.conversationId, BACKGROUND_CONTEXT);
-  }
-  if (!conversation && existing) throw new Error('无法恢复已有会话');
-  if (!conversation) {
-    const created = await createConversation(harness, input);
-    if (!created) return submitLegacyAnswer(
-      provider,
-      input.modelId,
-      sessionId,
-      requestId,
-      input.messages,
-      input.quickAction ?? false,
-      input.webSearch ?? false,
-    );
-    conversation = created;
-  }
-
-  await attachWatch(requestId, conversation);
-  const submissionId = await harness.commit(async tx => {
+  const agent = agentFor(provider, input.modelId, input.quickAction ?? false, input.webSearch ?? false, messagesNeedFetch(input.messages));
+  const admit = (conversation: Conversation, content: UserInput, expectedTip?: string) => harness.commit(async tx => {
     const index = await tx.doc(RunIndexDoc, indexKey, null);
     if (index.submissionId) return index.submissionId;
-    const id = await conversation.submit(tx, {
-      type: 'input',
-      content: inputContent(input),
-      requestId,
-      whenBusy: 'reject',
+    const tip = await tx.doc(ConversationTipDoc, conversation.id);
+    if (expectedTip !== undefined && tip.requestId !== expectedTip) return null;
+    const submissionId = await conversation.submit(tx, {
+      type: 'input', content, requestId, whenBusy: 'reject',
     });
+    await configure(tx, conversation.id, agent);
+    tip.requestId = requestId;
     index.taskId = null;
     index.sessionId = sessionId;
     index.requestId = requestId;
     index.conversationId = conversation.id;
-    index.submissionId = id;
-    return id;
+    index.submissionId = submissionId;
+    if (contextPlan) index.contextKey = contextPlan.contextKey;
+    return submissionId;
   }, BACKGROUND_CONTEXT);
+
+  let conversation: Conversation | undefined;
+  let submissionId = existing?.submissionId ?? null;
+  if (existing?.conversationId) {
+    conversation = await harness.conversation(existing.conversationId, BACKGROUND_CONTEXT);
+  }
+  if (!conversation && existing) throw new Error('无法恢复已有会话');
+  const rebuilt = rebuildInput(input);
+  if (!conversation || !submissionId) {
+    const parent = await reusableParent(harness, input);
+    if (parent) {
+      const latestUser = input.messages.findLast(message => message.role === 'user')!;
+      const content = input.conversationContent || latestUser.content;
+      if (contextPlan?.parent && !contextPlan.parent.fork) {
+        try {
+          submissionId = await admit(parent.conversation, content, parentRequestId);
+        } catch (error) {
+          if (!(error instanceof ConversationBusy)) throw error;
+        }
+      }
+      if (submissionId) {
+        conversation = parent.conversation;
+      } else {
+        conversation = await parent.conversation.fork(parent.answerEntryId, { ownership: { kind: 'ownerless' }, agent }, BACKGROUND_CONTEXT);
+        submissionId = await admit(conversation, content);
+      }
+    } else {
+      conversation = await harness.createConversation({
+        ownership: { kind: 'ownerless' },
+        agent,
+        init: async (tx, conversationId) => {
+          for (const message of rebuilt.history) {
+            await tx.appendEntry(conversationId, { kind: 'resprout.history', model: [message] });
+          }
+        },
+      }, BACKGROUND_CONTEXT);
+      submissionId = await admit(conversation, rebuilt.content);
+    }
+  }
+
+  if (!submissionId) throw new Error('无法提交回答任务');
+  await attachWatch(requestId, conversation, submissionId);
   const submission = await harness.submission(submissionId, BACKGROUND_CONTEXT);
   if (!submission) throw new Error('无法读取已提交的回答任务');
   const settled = await submission.wait(BACKGROUND_CONTEXT);
@@ -569,9 +604,7 @@ async function submitConversationAnswer(input: DurableChatInput): Promise<Answer
     const index = await tx.doc(RunIndexDoc, indexKey, null);
     index.answerEntryId = answerEntryId;
   }, BACKGROUND_CONTEXT);
-  const result = await readAnswer(conversation, answerEntryId);
-  await compactIfNeeded(harness, conversation, provider, input.modelId, result);
-  return result;
+  return readAnswer(conversation, answerEntryId);
 }
 
 function runResult(task: TaskRecord<JsonValue, JsonValue, AnswerResult>, requestId: string): RunResult {
@@ -612,7 +645,7 @@ async function conversationRunResult(
     result = await readAnswer(conversation, record.answer);
   } else {
     const live = await harness.snapshot(LiveDoc, conversationId, BACKGROUND_CONTEXT);
-    result = messageParts(live?.generation?.message);
+    if (live?.run?.inputs.includes(submissionId)) result = messageParts(live.generation?.message);
   }
   return {
     requestId: index.requestId,

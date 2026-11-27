@@ -1,3 +1,5 @@
+import type { DurableContextPlan } from './chat-context.ts';
+
 export type ProviderKind = 'deepseek' | 'openai';
 export type ModelInput = 'text' | 'image';
 export type ModelContexts = Record<string, number>;
@@ -173,6 +175,7 @@ export interface ChatOptions {
   durable?: boolean;
   parentRequestId?: string;
   conversationContent?: string;
+  contextPlan?: DurableContextPlan;
   quickAction?: boolean;
   webSearch?: boolean;
   purpose?: string;

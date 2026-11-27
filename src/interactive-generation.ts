@@ -1,5 +1,5 @@
 import { streamChat } from './api.ts';
-import type { ChatModelRef, ChatOptions, ChatUsage } from './api.ts';
+import type { ChatModelRef, ChatOptions, ChatUsage, OutgoingChatMessage } from './api.ts';
 import {
   fallbackExplanation,
   focusedSelectionText,
@@ -92,6 +92,7 @@ export interface InteractiveProgress {
 }
 
 export interface RequestInteractiveHtmlOptions {
+  requestMessages?: readonly OutgoingChatMessage[] | undefined;
   onDelta?: ((output: string) => void) | undefined;
   onProgress?: ((progress: InteractiveProgress) => void) | undefined;
   onDiagnostics?: ((recorder: InteractiveDiagnosticsRecorder) => void) | undefined;
@@ -162,7 +163,7 @@ interface CallContext {
 }
 
 async function requestAgent(
-  messages: readonly InteractiveMessage[],
+  messages: readonly OutgoingChatMessage[],
   model: ChatModelRef | null,
   onDelta: ((output: string) => void) | null,
   options: ChatOptions,
@@ -288,7 +289,7 @@ function parseAgentResult(rawOutput: string): { html: string; explanation: strin
 export async function requestInteractiveHtml(
   messages: readonly InteractiveMessage[],
   model: ChatModelRef | null,
-  { onDelta, onProgress, onDiagnostics, signal }: RequestInteractiveHtmlOptions = {},
+  { requestMessages, onDelta, onProgress, onDiagnostics, signal }: RequestInteractiveHtmlOptions = {},
 ): Promise<InteractiveResult> {
   const startedAt = Date.now();
   const topic = topicFor(messages);
@@ -319,7 +320,7 @@ export async function requestInteractiveHtml(
   try {
     progress('generation');
     const generationStarted = Date.now();
-    const rawOutput = await requestAgent(messages, model, onDelta ?? null, { purpose: 'interactive' }, {
+    const rawOutput = await requestAgent(requestMessages ?? messages, model, onDelta ?? null, { purpose: 'interactive' }, {
       diagnostics,
       signal,
       onTool: name => {

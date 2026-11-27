@@ -2,6 +2,7 @@ import { useMemo, useRef } from 'react';
 import { Position } from '@xyflow/react';
 import { DEFAULT_ANSWER_SIZE, DEFAULT_INTERACTIVE_SIZE, DEFAULT_MULTI_INTERACTIVE_SIZE, DEFAULT_MULTI_MODEL_SIZE, multiModelGenerationKind } from './session.ts';
 import type { ConversationEdge, ConversationNode } from './session.ts';
+import { buildConversationThreads, conversationThreadRootId } from './conversation-thread.ts';
 import { useStore } from './store.ts';
 
 type FlowNodeCache = {
@@ -14,6 +15,7 @@ type FlowNodeCache = {
 type FlowEdgeCache = {
   sourceEdge: ConversationEdge;
   source: string;
+  target: string;
   zIndex: number;
   checkpoint: boolean;
   anchor: ConversationEdge['data']['anchor'];
@@ -34,11 +36,9 @@ function nodeSize(node: ConversationNode): { width: number; height: number } {
 function nodeHandles(node: ConversationNode, docked: boolean): ConversationNode['handles'] {
   const { width, height } = nodeSize(node);
   if (docked) {
-    // 固定到左侧面板时，节点盒位于屏幕左侧：所有连接集中到右缘中点，连线看起来接入面板。
-    const midY = height / 2 - 6;
     return [
-      { id: null, type: 'target', position: Position.Right, x: width - 6, y: midY, width: 12, height: 12 },
-      { id: 'right', type: 'source', position: Position.Right, x: width - 6, y: midY, width: 12, height: 12 },
+      { id: null, type: 'target', position: Position.Right, x: width - 6, y: height / 2 - 6, width: 12, height: 12 },
+      { id: 'right', type: 'source', position: Position.Right, x: width - 6, y: height / 2 - 6, width: 12, height: 12 },
       ...(node.data.role === 'assistant'
         ? [{ id: 'left', type: 'source' as const, position: Position.Right, x: width - 6, y: height * 0.75 - 6, width: 12, height: 12 }]
         : []),
@@ -60,12 +60,10 @@ function answeredQuestionIds(nodes: ConversationNode[], edges: ConversationEdge[
     .map(edge => edge.source));
 }
 
-// 钉固后画布只显示被固定节点及其下游（沿连线可达）的子树。
 function pinnedSubtreeIds(nodes: ConversationNode[], edges: ConversationEdge[], pinnedId: string): Set<string> {
   const nodeById = new Map(nodes.map(node => [node.id, node]));
   const incomingByTarget = new Map(edges.map(edge => [edge.target, edge]));
   const answered = answeredQuestionIds(nodes, edges);
-  // 已回答问题会被折叠成 checkpoint，其出边在展示上重定向到该问题的父节点，可达性按重定向后的图计算。
   const virtualSource = (edge: ConversationEdge): string | null => {
     if (answered.has(edge.source) && nodeById.get(edge.target)?.data.role === 'assistant') {
       return incomingByTarget.get(edge.source)?.source ?? null;
@@ -88,33 +86,61 @@ function pinnedSubtreeIds(nodes: ConversationNode[], edges: ConversationEdge[], 
   return visible;
 }
 
-export function visibleLayoutGraph(nodes: ConversationNode[], edges: ConversationEdge[], pinnedId: string | null = null): { nodes: ConversationNode[]; edges: ConversationEdge[] } {
+export function visibleLayoutGraph(
+  nodes: ConversationNode[],
+  edges: ConversationEdge[],
+  pinnedId: string | null = null,
+  conversationRootIds: readonly string[] = [],
+): { nodes: ConversationNode[]; edges: ConversationEdge[] } {
   if (pinnedId) {
     const visible = pinnedSubtreeIds(nodes, edges, pinnedId);
     nodes = nodes.filter(node => visible.has(node.id));
     edges = edges.filter(edge => visible.has(edge.target));
   }
+  const threads = buildConversationThreads(nodes, edges, conversationRootIds);
+  const threadByMember = new Map<string, (typeof threads)[number]>();
+  for (const thread of threads) {
+    for (const id of thread.messageIds) threadByMember.set(id, thread);
+  }
   const checkpoints = answeredQuestionIds(nodes, edges);
   const incomingByTarget = new Map(edges.map(edge => [edge.target, edge]));
-  return {
-    nodes: nodes.filter(node => !checkpoints.has(node.id)),
-    edges: edges.flatMap(edge => {
-      if (checkpoints.has(edge.target)) return [];
-      if (checkpoints.has(edge.source)) {
-        const incoming = incomingByTarget.get(edge.source);
-        return incoming ? [{
-          ...edge,
-          source: incoming.source,
-          data: {
-            ...edge.data,
-            anchor: incoming.data?.anchor ?? edge.data?.anchor,
-            highlightId: incoming.data?.highlightId ?? edge.data?.highlightId,
-          },
-        }] : [];
-      }
-      return [edge];
-    }),
-  };
+  const nodeById = new Map(nodes.map(node => [node.id, node]));
+  const threadByRoot = new Map(threads.map(thread => [thread.rootId, thread]));
+  const visibleNodes = nodes.flatMap(node => {
+    if (checkpoints.has(node.id)) return [];
+    const thread = threadByRoot.get(node.id);
+    if (thread) return [thread.node];
+    if (threadByMember.has(node.id)) return [];
+    return [node];
+  });
+  const visibleEdges = edges.flatMap((edge): ConversationEdge[] => {
+    if (checkpoints.has(edge.target)) return [];
+    let source = edge.source;
+    let target = edge.target;
+    let data = edge.data;
+    if (checkpoints.has(edge.source) && nodeById.get(edge.target)?.data.role === 'assistant') {
+      const incoming = incomingByTarget.get(edge.source);
+      if (!incoming) return [];
+      source = incoming.source;
+      data = {
+        ...data,
+        checkpoint: true,
+        anchor: incoming.data?.anchor ?? data?.anchor,
+        highlightId: incoming.data?.highlightId ?? data?.highlightId,
+      };
+    }
+    const sourceThread = threadByMember.get(source);
+    const targetThread = threadByMember.get(target);
+    if (sourceThread && sourceThread === targetThread) return [];
+    if (sourceThread) {
+      data = { ...data, threadRootId: sourceThread.rootId, sourceMessageId: source };
+      source = sourceThread.id;
+    }
+    if (targetThread) target = targetThread.id;
+    if (source === target) return [];
+    return [{ ...edge, source, target, data }];
+  });
+  return { nodes: visibleNodes, edges: visibleEdges };
 }
 
 export function useFlowGraph(nodes: ConversationNode[], edges: ConversationEdge[]): {
@@ -124,64 +150,41 @@ export function useFlowGraph(nodes: ConversationNode[], edges: ConversationEdge[
   const nodeCache = useRef(new Map<string, FlowNodeCache>());
   const edgeCache = useRef(new Map<string, FlowEdgeCache>());
   const pinnedNodeId = useStore(state => state.pinnedNodeId);
+  const conversationRootIds = useStore(state => state.conversationRootIds);
 
   return useMemo(() => {
-    const pinnedVisible = pinnedNodeId ? pinnedSubtreeIds(nodes, edges, pinnedNodeId) : null;
+    const graph = visibleLayoutGraph(nodes, edges, pinnedNodeId, conversationRootIds);
     const nodeLayers = new Map<string, number>();
-    const nodeById = new Map(nodes.map(node => [node.id, node]));
-    const incomingByTarget = new Map(edges.map(edge => [edge.target, edge]));
-    const answeredQuestions = answeredQuestionIds(nodes, edges);
     const nextNodeCache = new Map<string, FlowNodeCache>();
-    const flowNodes = nodes.flatMap((node, index) => {
-      if (answeredQuestions.has(node.id)) return [];
-      if (pinnedVisible && !pinnedVisible.has(node.id)) return [];
-      const zIndex = 2 * (index + 1 + (node.selected ? nodes.length : 0));
+    const flowNodes = graph.nodes.map((node, index) => {
+      const zIndex = 2 * (index + 1 + (node.selected ? graph.nodes.length : 0));
       nodeLayers.set(node.id, zIndex);
-      const docked = node.id === pinnedNodeId;
+      const docked = node.id === pinnedNodeId || node.data.threadRootId === pinnedNodeId;
       const previous = nodeCache.current.get(node.id);
-      const cached = previous?.source === node && previous.zIndex === zIndex && previous.docked === docked ? previous : null;
+      const cached = node.type !== 'thread' && previous?.source === node && previous.zIndex === zIndex && previous.docked === docked ? previous : null;
       const value = cached?.value ?? {
         ...node,
         handles: node.handles ?? nodeHandles(node, docked),
-        draggable: (node.data.nodeType !== 'question' || !answeredQuestions.has(node.id)) && !docked,
+        draggable: !docked,
         dragHandle: '.node-drag-edge, .question-collapsed-mark',
         zIndex,
       };
       nextNodeCache.set(node.id, cached ?? { source: node, zIndex, docked, value });
-      return [value];
+      return value;
     });
     const nextEdgeCache = new Map<string, FlowEdgeCache>();
-    const flowEdges = edges.flatMap(edge => {
-      if (answeredQuestions.has(edge.target)) return [];
-      // 停靠节点只显示从它连出去的连线；连入的线收进面板，不再拐回右缘。
-      if (edge.target === pinnedNodeId) return [];
-      // 钉固期间隐藏子树之外的连线。
-      if (pinnedVisible && !pinnedVisible.has(edge.target)) return [];
-      let source = edge.source;
-      let connectionData = edge.data;
-      let checkpoint = false;
-      let anchor = edge.data?.anchor;
-      let highlightId = edge.data?.highlightId;
-      if (answeredQuestions.has(edge.source) && nodeById.get(edge.target)?.data.role === 'assistant') {
-        const incoming = incomingByTarget.get(edge.source);
-        if (!incoming) return [];
-        source = incoming.source;
-        checkpoint = true;
-        anchor = incoming.data?.anchor ?? anchor;
-        highlightId = incoming.data?.highlightId ?? highlightId;
-        connectionData = {
-          ...connectionData,
-          checkpoint,
-          anchor,
-          highlightId,
-        };
-      }
-      const sourceLayer = nodeLayers.get(source) ?? 2;
+    const flowEdges = graph.edges.flatMap(edge => {
+      if (pinnedNodeId && (edge.target === pinnedNodeId || conversationThreadRootId(edge.target) === pinnedNodeId)) return [];
+      const sourceLayer = nodeLayers.get(edge.source) ?? 2;
       const targetLayer = nodeLayers.get(edge.target) ?? 2;
       const zIndex = Math.max(0, Math.max(sourceLayer, targetLayer) - 1);
+      const checkpoint = Boolean(edge.data?.checkpoint);
+      const anchor = edge.data?.anchor;
+      const highlightId = edge.data?.highlightId;
       const previous = edgeCache.current.get(edge.id);
       const cached = previous?.sourceEdge === edge
-        && previous.source === source
+        && previous.source === edge.source
+        && previous.target === edge.target
         && previous.zIndex === zIndex
         && previous.checkpoint === checkpoint
         && previous.anchor === anchor
@@ -190,15 +193,16 @@ export function useFlowGraph(nodes: ConversationNode[], edges: ConversationEdge[
         : null;
       const value = cached?.value ?? {
         ...edge,
-        source,
         zIndex,
-        data: { ...connectionData, renderLayer: zIndex },
+        data: { ...edge.data, renderLayer: zIndex },
       };
-      nextEdgeCache.set(edge.id, cached ?? { sourceEdge: edge, source, zIndex, checkpoint, anchor, highlightId, value });
+      nextEdgeCache.set(edge.id, cached ?? {
+        sourceEdge: edge, source: edge.source, target: edge.target, zIndex, checkpoint, anchor, highlightId, value,
+      });
       return [value];
     });
     nodeCache.current = nextNodeCache;
     edgeCache.current = nextEdgeCache;
     return { flowNodes, flowEdges };
-  }, [nodes, edges, pinnedNodeId]);
+  }, [nodes, edges, pinnedNodeId, conversationRootIds]);
 }
