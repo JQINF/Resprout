@@ -40,9 +40,9 @@ Resprout 使用你配置的模型供应商与 API Key，不需要 Resprout 账�
 
 ## 安装与使用
 
-需要 **Node.js 22.19 或更高版本**。
+需要 **Node.js 22.19 或更高版本**（会同时安装 npm 和 npx）。如果尚未安装，请先从 <https://nodejs.org/> 下载并安装 Node.js，然后重新打开终端，执行 `node -v` 和 `npm -v` 确认安装成功。
 
-无需安装，直接运行：
+无需手动安装 Resprout，直接运行：
 
 ```bash
 npx --yes resprout

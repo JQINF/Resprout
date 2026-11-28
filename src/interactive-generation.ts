@@ -1,5 +1,6 @@
-import { streamChat } from './api.ts';
-import type { ChatModelRef, ChatOptions, ChatUsage, OutgoingChatMessage } from './api.ts';
+import { resumeInteractiveRun, streamChat } from './api.ts';
+import type { ChatAgentMessageEvent, ChatModelRef, ChatOptions, ChatToolCallEvent, ChatUsage, OutgoingChatMessage } from './api.ts';
+import type { EmbeddedPreviewRequest } from './embedded-preview-protocol.ts';
 import {
   fallbackExplanation,
   focusedSelectionText,
@@ -86,15 +87,22 @@ export interface FallbackInteractiveResult {
 
 export type InteractiveResult = GeneratedInteractiveResult | FallbackInteractiveResult;
 export type InteractiveProgressPhase = 'generation' | 'experiment' | 'check';
+export type InteractiveAgentEvent = ChatAgentMessageEvent | ChatToolCallEvent;
 
 export interface InteractiveProgress {
   phase: InteractiveProgressPhase;
 }
 
 export interface RequestInteractiveHtmlOptions {
+  runId: string;
+  sessionId: string;
+  nodeId: string;
+  resume?: boolean;
   requestMessages?: readonly OutgoingChatMessage[] | undefined;
   onDelta?: ((output: string) => void) | undefined;
   onProgress?: ((progress: InteractiveProgress) => void) | undefined;
+  onActivity?: ((event: InteractiveAgentEvent) => void) | undefined;
+  onPreviewRequest?: ((request: EmbeddedPreviewRequest) => void) | undefined;
   onDiagnostics?: ((recorder: InteractiveDiagnosticsRecorder) => void) | undefined;
   signal?: AbortSignal | undefined;
 }
@@ -158,8 +166,11 @@ export function buildInteractiveInstruction(topic: string): string {
 
 interface CallContext {
   diagnostics: InteractiveDiagnosticsRecorder;
+  resume?: boolean;
   signal?: AbortSignal | undefined;
   onTool?: ((name: string) => void) | undefined;
+  onActivity?: ((event: InteractiveAgentEvent) => void) | undefined;
+  onPreviewRequest?: ((request: EmbeddedPreviewRequest) => void) | undefined;
 }
 
 async function requestAgent(
@@ -176,10 +187,19 @@ async function requestAgent(
   let usage: ChatUsage | null = null;
   try {
     try {
-      await streamChat(messages, event => {
+      const handleEvent: Parameters<typeof streamChat>[1] = event => {
+        if (event.type === 'preview_request') {
+          call.onPreviewRequest?.(event.request);
+          return;
+        }
+        if (event.type === 'agent_message') {
+          call.onActivity?.(event);
+          return;
+        }
         if (event.type === 'tool_call') {
           if (event.agentTrace !== undefined) call.diagnostics.recordAgentTrace(event.agentTrace);
           call.onTool?.(event.name);
+          call.onActivity?.(event);
         }
         if (event.type === 'done') {
           stopReason = event.stopReason ?? '';
@@ -188,7 +208,9 @@ async function requestAgent(
         if (event.type !== 'text_delta') return;
         output += event.delta;
         onDelta?.(output);
-      }, model, options, call.signal);
+      };
+      if (call.resume) await resumeInteractiveRun(options.runId ?? '', handleEvent, call.signal);
+      else await streamChat(messages, handleEvent, model, options, call.signal);
     } catch (error) {
       call.diagnostics.recordAgentTrace(recordValue(error, 'agentTrace'));
       if (isInteractiveAbortLike(error, call.signal)) throw interactiveAbortError();
@@ -289,11 +311,10 @@ function parseAgentResult(rawOutput: string): { html: string; explanation: strin
 export async function requestInteractiveHtml(
   messages: readonly InteractiveMessage[],
   model: ChatModelRef | null,
-  { requestMessages, onDelta, onProgress, onDiagnostics, signal }: RequestInteractiveHtmlOptions = {},
+  { runId, sessionId, nodeId, resume, requestMessages, onDelta, onProgress, onActivity, onPreviewRequest, onDiagnostics, signal }: RequestInteractiveHtmlOptions,
 ): Promise<InteractiveResult> {
   const startedAt = Date.now();
   const topic = topicFor(messages);
-  const runId = `interactive:${typeof globalThis.crypto?.randomUUID === 'function' ? globalThis.crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
   const diagnostics = new InteractiveDiagnosticsRecorder({
     runId,
     runtimeVersion: INTERACTIVE_RUNTIME_VERSION,
@@ -320,9 +341,12 @@ export async function requestInteractiveHtml(
   try {
     progress('generation');
     const generationStarted = Date.now();
-    const rawOutput = await requestAgent(requestMessages ?? messages, model, onDelta ?? null, { purpose: 'interactive' }, {
+    const rawOutput = await requestAgent(requestMessages ?? messages, model, onDelta ?? null, { purpose: 'interactive', runId, sessionId, requestId: nodeId }, {
       diagnostics,
       signal,
+      resume,
+      onActivity,
+      onPreviewRequest,
       onTool: name => {
         if (name === 'preview' || name === 'act') progress('experiment');
         else if (name === 'write_artifact') progress('generation');

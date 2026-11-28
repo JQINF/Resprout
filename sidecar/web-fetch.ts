@@ -1,6 +1,8 @@
 import type { JsonObject, Tool } from '@earendil-works/pi-ai';
 import { Readability } from '@mozilla/readability';
 import { parseHTML } from 'linkedom';
+import { Agent, fetch as undiciFetch } from 'undici';
+import { resolvePublicAddress, type AddressLookup } from './network-policy.ts';
 
 export const FETCH_TOOLS: Tool[] = [
   {
@@ -29,6 +31,8 @@ export interface FetchToolResult {
 export interface FetchRunOptions {
   /** 测试用途：允许抓取本机/内网地址（生产侧不传，默认禁止）。 */
   readonly allowPrivateHosts?: boolean;
+  /** 测试用途：注入确定性 DNS 结果。 */
+  readonly lookup?: AddressLookup;
 }
 
 const LINK_PATTERN = /https?:\/\/[^\s<>"'）)\]]+/i;
@@ -62,14 +66,9 @@ function truncate(text: string, maximum = MAX_OUTPUT_CHARS): string {
   return text.length > maximum ? `${text.slice(0, maximum)}…\n（内容过长已截断，共 ${text.length} 字符）` : text;
 }
 
-// 内网/本机地址不允许抓取：sidecar 跑在用户机器上，防止模型诱导读取本机服务。
 function isBlockedHost(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (host === 'localhost' || host === '0.0.0.0' || host === '::1' || host.endsWith('.localhost') || host.endsWith('.local')) return true;
-  if (host.startsWith('127.') || host.startsWith('10.') || host.startsWith('169.254.') || host.startsWith('192.168.')) return true;
-  if (/^172\.(1[6-9]|2\d|3[01])\./.test(host)) return true;
-  if (host.startsWith('::ffff:127.') || host.startsWith('::ffff:10.') || host.startsWith('::ffff:192.168.')) return true;
-  return false;
+  return host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local');
 }
 
 function normalizeText(text: string): string {
@@ -140,28 +139,62 @@ async function readBody(response: Response): Promise<string> {
   return chunks.join('');
 }
 
-async function request(url: string, allowPrivateHosts: boolean): Promise<Response> {
+interface ControlledResponse {
+  response: Response;
+  release: () => Promise<void>;
+}
+
+async function discardResponse(controlled: ControlledResponse): Promise<void> {
+  try { await controlled.response.body?.cancel(); } catch {}
+  await controlled.release();
+}
+
+async function readControlledBody(controlled: ControlledResponse): Promise<string> {
+  try { return await readBody(controlled.response); }
+  finally { await controlled.release(); }
+}
+
+async function request(url: string, options: FetchRunOptions, headers?: Record<string, string>): Promise<ControlledResponse> {
   let current = new URL(url);
+  const allowPrivateHosts = options.allowPrivateHosts === true;
   for (let hop = 0; ; hop += 1) {
     if (current.protocol !== 'http:' && current.protocol !== 'https:') throw new Error('仅支持 http/https 链接');
     if (!allowPrivateHosts && isBlockedHost(current.hostname)) throw new Error('不允许访问本机或内网地址');
     if (hop > MAX_REDIRECTS) throw new Error('重定向次数过多');
-    const response = await fetch(current, {
-      redirect: 'manual',
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-      headers: {
-        'user-agent': 'resprout-sidecar/1.0 (+https://github.com/resprout)',
-        accept: 'text/html,text/plain,text/markdown,application/xhtml+xml;q=0.9,*/*;q=0.5',
-        'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
+    const selected = await resolvePublicAddress(current.hostname, allowPrivateHosts, options.lookup);
+    const dispatcher = new Agent({
+      connect: {
+        lookup: (_hostname, lookupOptions, callback) => {
+          if (lookupOptions.all) callback(null, [{ address: selected.address, family: selected.family }]);
+          else callback(null, selected.address, selected.family);
+        },
       },
     });
+    let response: Response;
+    try {
+      response = await undiciFetch(current, {
+        redirect: 'manual',
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+        dispatcher,
+        headers: headers ?? {
+          'user-agent': 'resprout-sidecar/1.0 (+https://github.com/resprout)',
+          accept: 'text/html,text/plain,text/markdown,application/xhtml+xml;q=0.9,*/*;q=0.5',
+          'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
+        },
+      }) as unknown as Response;
+    } catch (error) {
+      await dispatcher.destroy();
+      throw error;
+    }
+    const controlled = { response, release: () => dispatcher.destroy() };
     if (response.status >= 300 && response.status < 400) {
       const location = response.headers.get('location');
+      await discardResponse(controlled);
       if (!location) throw new Error(`重定向缺少目标地址（HTTP ${response.status}）`);
       current = new URL(location, current);
       continue;
     }
-    return response;
+    return controlled;
   }
 }
 
@@ -183,21 +216,24 @@ function extractFromHtml(html: string): { title: string; text: string } {
   return { title, text: normalizeText(body.textContent ?? '') };
 }
 
-async function githubRepoPage(target: GitHubRepoTarget): Promise<string> {
+async function githubRepoPage(target: GitHubRepoTarget, options: FetchRunOptions): Promise<string> {
   const apiBase = `https://api.github.com/repos/${target.owner}/${target.repo}`;
   const headers = {
     accept: 'application/vnd.github+json',
     'user-agent': 'resprout-sidecar/1.0',
   };
-  const metaResponse = await fetch(apiBase, { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-  if (!metaResponse.ok) throw new Error(`GitHub 仓库信息获取失败（HTTP ${metaResponse.status}）`);
-  const meta: unknown = await metaResponse.json();
+  const metaControlled = await request(apiBase, options, headers);
+  if (!metaControlled.response.ok) {
+    const status = metaControlled.response.status;
+    await discardResponse(metaControlled);
+    throw new Error(`GitHub 仓库信息获取失败（HTTP ${status}）`);
+  }
+  const meta: unknown = JSON.parse(await readControlledBody(metaControlled));
   if (!isRecord(meta)) throw new Error('GitHub 返回了无效的仓库信息');
-  const readmeResponse = await fetch(`${apiBase}/readme`, {
-    headers: { ...headers, accept: 'application/vnd.github.raw+json' },
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-  });
-  const readme = readmeResponse.ok ? normalizeText(await readmeResponse.text()) : '（该仓库没有 README）';
+  const readmeControlled = await request(`${apiBase}/readme`, options, { ...headers, accept: 'application/vnd.github.raw+json' });
+  let readme = '（该仓库没有 README）';
+  if (readmeControlled.response.ok) readme = normalizeText(await readControlledBody(readmeControlled));
+  else await discardResponse(readmeControlled);
   const topics = Array.isArray(meta.topics) ? meta.topics.map(String).filter(Boolean).join(', ') : '';
   const metaLine = [
     meta.language ? `语言：${String(meta.language)}` : '',
@@ -215,7 +251,8 @@ async function githubRepoPage(target: GitHubRepoTarget): Promise<string> {
   return truncate(`${sections.join('\n')}\n\n## README\n\n${readme || '（README 为空）'}`);
 }
 
-async function fetchPage(url: string, allowPrivateHosts = false): Promise<FetchToolResult> {
+async function fetchPage(url: string, options: FetchRunOptions = {}): Promise<FetchToolResult> {
+  const allowPrivateHosts = options.allowPrivateHosts === true;
   let parsed: URL;
   try {
     parsed = new URL(url);
@@ -232,17 +269,19 @@ async function fetchPage(url: string, allowPrivateHosts = false): Promise<FetchT
   const gh = githubTarget(parsed);
   try {
     if (gh?.kind === 'repo') {
-      return { isError: false, output: await githubRepoPage(gh) };
+      return { isError: false, output: await githubRepoPage(gh, options) };
     }
     const fetchUrl = gh?.kind === 'blob'
       ? `https://raw.githubusercontent.com/${gh.owner}/${gh.repo}/${encodeURIComponent(gh.ref)}/${gh.path.split('/').map(encodeURIComponent).join('/')}`
       : url;
-    const response = await request(fetchUrl, allowPrivateHosts);
-    if (!response.ok) {
-      return { isError: true, output: `抓取失败：HTTP ${response.status}` };
+    const controlled = await request(fetchUrl, options);
+    if (!controlled.response.ok) {
+      const status = controlled.response.status;
+      await discardResponse(controlled);
+      return { isError: true, output: `抓取失败：HTTP ${status}` };
     }
-    const contentType = (response.headers.get('content-type') ?? '').split(';')[0]?.trim().toLowerCase() ?? '';
-    const body = await readBody(response);
+    const contentType = (controlled.response.headers.get('content-type') ?? '').split(';')[0]?.trim().toLowerCase() ?? '';
+    const body = await readControlledBody(controlled);
     if (contentType.includes('html') || (!contentType && /<\s*html[\s>]/i.test(body.slice(0, 2000)))) {
       const page = extractFromHtml(body);
       if (!page.text) return { isError: true, output: '未能从页面提取到可读文本（页面可能依赖脚本渲染或没有正文）' };
@@ -257,8 +296,9 @@ async function fetchPage(url: string, allowPrivateHosts = false): Promise<FetchT
     return { isError: true, output: `该链接返回的内容类型（${contentType || '未知'}）不是可读的网页文本；如果是 PDF 或文件，请下载后拖入画布` };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    const cause = error instanceof Error && error.cause instanceof Error ? `：${error.cause.message}` : '';
     if (message.includes('中止')) return { isError: true, output: message };
-    return { isError: true, output: `抓取 ${url} 失败：${message}` };
+    return { isError: true, output: `抓取 ${url} 失败：${message}${cause}` };
   }
 }
 
@@ -266,5 +306,5 @@ export async function runFetchTool(name: string, args: JsonObject | undefined, o
   if (name !== 'fetch_page') return { isError: true, output: `未知工具：${name}` };
   const url = String(args?.url ?? '').trim();
   if (!url) return { isError: true, output: 'url 不能为空' };
-  return fetchPage(url, options.allowPrivateHosts === true);
+  return fetchPage(url, options);
 }

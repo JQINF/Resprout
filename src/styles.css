@@ -830,6 +830,20 @@ button:not(:disabled):active { transform: translateY(0) scale(0.98); }
 .interactive-frame-error button:hover { background: #fdeae7; }
 .interactive-frame-wrap { position: relative; flex: 1; width: 100%; height: 100%; min-height: 0; pointer-events: auto; }
 .interactive-frame { display: block; width: 100%; height: 100%; border: 0; background: #fff; pointer-events: auto; }
+.interactive-workspace { position: relative; flex: 1; display: flex; gap: 12px; min-height: 0; padding: 0; overflow: hidden; }
+
+.embedded-frame-stage { flex: 1.2 1 0; display: flex; justify-content: center; min-width: 0; min-height: 0; }
+.embedded-agent-panel { flex: 1 1 auto; display: flex; flex-direction: column; gap: 12px; max-width: none; min-width: 0; min-height: 120px; overflow: hidden; padding: 12px; box-sizing: border-box; }
+.embedded-frame-shell { position: relative; flex: 0 0 auto; width: 100%; min-height: 0; overflow: hidden; border: 0; border-radius: 0; background: #fff; }
+.embedded-frame { position: absolute; top: 0; left: 0; width: 1200px; height: 800px; transform-origin: top left; }
+.embedded-frame-shell.is-locked .embedded-frame { pointer-events: none; }
+.embedded-frame-lock { position: absolute; inset: 0; z-index: 2; display: flex; align-items: flex-start; justify-content: center; padding: 10px; pointer-events: auto; cursor: default; box-sizing: border-box; }
+.embedded-frame-lock span { padding: 5px 9px; border: 1px solid rgba(207, 218, 206, 0.94); border-radius: 999px; color: #4d6b55; background: rgba(248, 250, 247, 0.92); box-shadow: 0 2px 8px rgba(41, 67, 47, 0.08); font-size: 10px; line-height: 1.4; text-align: center; }
+.embedded-frame-empty { flex: 1; display: grid; place-items: center; min-height: 160px; color: #8a998e; font-size: 12px; }
+.embedded-result-status { position: absolute; right: 14px; bottom: 14px; left: 14px; z-index: 4; display: grid; gap: 4px; max-height: 42%; overflow: auto; padding: 12px 14px; border: 1px solid #d8e1d7; border-radius: 10px; color: #687a6e; background: rgba(248, 250, 247, 0.96); box-shadow: 0 8px 24px rgba(41, 67, 47, 0.1); font-size: 11px; line-height: 1.55; }
+.embedded-result-status strong { color: #41654d; font-size: 13px; }
+.embedded-result-status.failed strong,
+.embedded-result-status.failed span { color: #a34a42; }
 .react-flow__node.dragging .interactive-frame-wrap,
 .react-flow__node.dragging .interactive-frame,
 .canvas-host.is-pointer-gesture .interactive-frame-wrap,
@@ -854,14 +868,38 @@ button:not(:disabled):active { transform: translateY(0) scale(0.98); }
 }
 .interactive-status strong { color: #41654d; font-size: 14px; }
 .interactive-status.failed strong, .interactive-status.failed span { color: #a34a42; }
-.interactive-generation-preview { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; opacity: 0.26; pointer-events: none; }
-.interactive-generation-overlay { position: relative; z-index: 1; display: grid; justify-items: center; gap: 10px; max-width: 420px; padding: 20px 24px; border: 1px solid #d8e1d7; border-radius: 14px; background: #f8faf7; box-shadow: 0 10px 30px rgba(41, 67, 47, 0.08); }
-.interactive-spinner { width: 24px; height: 24px; border: 2px solid #d6e2d6; border-top-color: #527a5e; border-radius: 50%; animation: interactive-spin 0.9s linear infinite; }
+.interactive-generation-heading { flex: 0 0 auto; display: flex; align-items: center; justify-content: center; gap: 10px; text-align: left; }
+.interactive-generation-heading > div { display: grid; gap: 2px; }
+.interactive-generation-heading strong { font-size: 14px; }
+.interactive-generation-heading span { color: #7b8a80; font-size: 11px; }
+
+.interactive-agent-feed { flex: 1 1 0; display: flex; flex-direction: column; gap: 9px; min-width: 0; min-height: 0; overflow-x: hidden; overflow-y: auto; padding-right: 3px; scrollbar-width: thin; }
+.embedded-agent-panel .interactive-agent-feed { flex-basis: 220px; max-width: 100%; }
+.interactive-agent-message,
+.interactive-agent-tool { flex: 0 0 auto; min-width: 0; padding: 10px 11px; border: 1px solid #e0e7de; border-radius: 10px; background: rgba(255, 255, 255, 0.82); }
+.interactive-agent-message section { margin-top: 8px; }
+.interactive-agent-message h4 { margin: 0 0 4px; color: #75847a; font-size: 10px; font-weight: 600; }
+.interactive-agent-message pre,
+.interactive-agent-tool pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; color: #4f5f54; font-family: inherit; font-size: 11px; line-height: 1.65; }
+.interactive-agent-activity-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.interactive-agent-activity-head strong { min-width: 0; color: #496552; font-size: 11px; }
+.interactive-agent-activity-head > span:last-child { margin-left: auto; color: #849087; font-size: 10px; white-space: nowrap; }
+.interactive-agent-status-dot { flex: 0 0 auto; width: 6px; height: 6px; border-radius: 50%; background: #7a987f; }
+.interactive-agent-tool.is-running .interactive-agent-status-dot { background: #668aa0; animation: interactive-pulse 1.2s ease-in-out infinite; }
+.interactive-agent-tool.is-error .interactive-agent-status-dot { background: #a34a42; }
+.interactive-agent-tool.is-error { border-color: #e7cbc6; }
+.interactive-agent-tool p { margin: 6px 0 0; color: #64736a; font-size: 11px; line-height: 1.55; overflow-wrap: anywhere; }
+.interactive-agent-tool-error { margin-top: 7px; color: #a34a42; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
+.interactive-agent-tool details { margin-top: 7px; }
+.interactive-agent-tool summary { color: #819087; cursor: pointer; font-size: 10px; user-select: none; }
+.interactive-agent-tool details pre { max-height: 180px; margin-top: 6px; overflow: auto; padding: 7px; border-radius: 6px; background: #f2f5f1; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; }
+.interactive-agent-waiting { margin: auto; padding: 20px; color: #8a998e; text-align: center; }
+.interactive-spinner { flex: 0 0 auto; width: 20px; height: 20px; border: 2px solid #d6e2d6; border-top-color: #527a5e; border-radius: 50%; animation: interactive-spin 0.9s linear infinite; }
 .interactive-explanation-empty.is-pending { animation: interactive-pulse 1.6s ease-in-out infinite; }
 @keyframes interactive-spin { to { transform: rotate(360deg); } }
 @keyframes interactive-pulse { 0%, 100% { opacity: 0.45; } 50% { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) {
-  .interactive-spinner, .interactive-explanation-empty.is-pending { animation: none; }
+  .interactive-spinner, .interactive-explanation-empty.is-pending, .interactive-agent-tool.is-running .interactive-agent-status-dot { animation: none; }
 }
 .node-footer .node-diagnostic-summary {
   flex: 1;

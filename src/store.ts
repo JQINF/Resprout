@@ -3,6 +3,7 @@ import type { Connection, EdgeChange, NodeChange, XYPosition } from '@xyflow/rea
 import { create } from 'zustand';
 import {
   activateProviderRequest,
+  cancelInteractiveRunRequest,
   deleteProviderRequest,
   detectModelInputs,
   getProviders,
@@ -36,8 +37,9 @@ import {
   readinessToTechnicalStatus,
   requestInteractiveHtml,
 } from './interactive-generation.ts';
-import { extractGenerationPreview } from './interactive-json.ts';
-import type { FallbackInteractiveResult, InteractiveResult, InteractiveStage } from './interactive-generation.ts';
+import { applyInteractiveAgentActivity } from './interactive-agent-activity.ts';
+import { handleEmbeddedPreviewRequest } from './embedded-preview-host.ts';
+import type { FallbackInteractiveResult, InteractiveAgentEvent, InteractiveResult, InteractiveStage } from './interactive-generation.ts';
 import { DiagnosticBundleStore } from './interactive-diagnostics.ts';
 import { checkInteractiveReadiness } from './interactive-runtime.ts';
 import { assessLegacyCard } from './interactive-validation.ts';
@@ -128,6 +130,7 @@ export interface InteractiveSelection {
 interface GenerationModelOptions {
   model?: ModelSelection;
   position?: XYPosition;
+  resume?: boolean;
 }
 
 interface SendMessageOptions extends GenerationModelOptions {
@@ -873,7 +876,8 @@ export const useStore = create<ResproutStore>()((set, get) => ({
     const sessionId = current.session.id;
     const source = current.nodes.find(node => node.id === sourceId);
     const existing = existingId ? current.nodes.find(node => node.id === existingId && node.data.role === 'interactive') : null;
-    if (!source || (existingId && (!existing || existing.data.pending))) return;
+    const resuming = options.resume === true && Boolean(existing?.data.interactiveRunId);
+    if (!source || (existingId && (!existing || (existing.data.pending && !resuming)))) return;
 
     const id = existing?.id ?? crypto.randomUUID();
     const size = { w: DEFAULT_INTERACTIVE_SIZE.width, h: DEFAULT_INTERACTIVE_SIZE.height };
@@ -911,6 +915,7 @@ export const useStore = create<ResproutStore>()((set, get) => ({
       reviewStatus: existing.data.reviewStatus,
       technicalStatus: existing.data.technicalStatus,
       verificationSummary: existing.data.verificationSummary,
+      embeddedPreview: resuming ? existing.data.previousEmbeddedPreview ?? undefined : existing.data.embeddedPreview,
     } : null;
 
     if (existing) {
@@ -923,6 +928,7 @@ export const useStore = create<ResproutStore>()((set, get) => ({
                 pending: true,
                 error: '',
                 phase: 'generation',
+                agentActivities: resuming ? node.data.agentActivities ?? [] : [],
                 fallback: false,
                 cancelled: false,
                 generationDiagnostic: null,
@@ -943,6 +949,7 @@ export const useStore = create<ResproutStore>()((set, get) => ({
           pending: true,
           error: '',
           phase: 'generation',
+          agentActivities: [],
           fallback: false,
           cancelled: false,
           generationDiagnostic: null,
@@ -977,7 +984,7 @@ export const useStore = create<ResproutStore>()((set, get) => ({
       });
     }
 
-    const { runId, signal } = beginGeneration(sessionId, id, 'interactive');
+    const { runId, signal } = beginGeneration(sessionId, id, 'interactive', resuming ? existing?.data.interactiveRunId : undefined);
     const diagnosticKey = `${sessionId}:${id}`;
     interactiveDiagnostics.delete(diagnosticKey);
     const isCurrentRun = (): boolean => isCurrentGeneration(sessionId, id, 'interactive', runId);
@@ -990,15 +997,22 @@ export const useStore = create<ResproutStore>()((set, get) => ({
           : node),
       }));
     };
-    let previewUpdatedAt = 0;
-    const updatePreview = (output: string): void => {
-      if (signal.aborted) return;
-      const now = Date.now();
-      if (now - previewUpdatedAt < 160) return;
-      previewUpdatedAt = now;
-      const previewContent = extractGenerationPreview(output);
-      if (!previewContent) return;
-      updateNode({ previewContent });
+    updateNode({
+      activeRunId: runId,
+      interactiveRunId: runId,
+      previousEmbeddedPreview: resuming
+        ? existing?.data.previousEmbeddedPreview ?? null
+        : previousResult ? existing?.data.embeddedPreview ?? null : null,
+    });
+    void persistGenerationSession(sessionId).catch(() => {});
+    const updateActivity = (event: InteractiveAgentEvent): void => {
+      if (signal.aborted || !isCurrentRun()) return;
+      updateGenerationSession(sessionId, state => ({
+        ...state,
+        nodes: state.nodes.map((node): ConversationNode => node.id === id
+          ? { ...node, data: { ...node.data, agentActivities: applyInteractiveAgentActivity(node.data.agentActivities ?? [], event) } }
+          : node),
+      }));
     };
     const startedAt = Date.now();
 
@@ -1036,7 +1050,7 @@ export const useStore = create<ResproutStore>()((set, get) => ({
         updateNode({
           content: retained.content,
           explanation: retained.explanation,
-          previewContent: '',
+          embeddedPreview: previousResult?.embeddedPreview,
           pending: false,
           phase: undefined,
           fallback: false,
@@ -1058,7 +1072,6 @@ export const useStore = create<ResproutStore>()((set, get) => ({
         updateNode({
           content: '',
           explanation: result.explanation,
-          previewContent: '',
           pending: false,
           phase: undefined,
           fallback: true,
@@ -1075,20 +1088,25 @@ export const useStore = create<ResproutStore>()((set, get) => ({
 
     let generated: InteractiveResult | null = null;
     try {
-      const modelInputs: ModelInput[] = messages.some(message => message.assetId) && selectedModel
+      const modelInputs: ModelInput[] = resuming ? ['text'] : messages.some(message => message.assetId) && selectedModel
         ? await ensureModelInputs(selectedModel)
         : selectedModel
           ? current.providers.find(provider => provider.id === selectedModel.providerId)?.modelInputs?.[selectedModel.modelId] ?? ['text']
           : ['text'];
-      const requestMessages = await prepareImageMessages(messages, modelInputs);
+      const requestMessages = resuming ? messages : await prepareImageMessages(messages, modelInputs);
       generated = await requestInteractiveHtml(messages, selectedModel, {
+        runId,
+        sessionId,
+        nodeId: id,
+        resume: resuming,
         requestMessages,
         signal,
-        onDelta: updatePreview,
         onProgress: ({ phase }) => {
           if (signal.aborted) return;
           updateNode({ phase });
         },
+        onActivity: updateActivity,
+        onPreviewRequest: handleEmbeddedPreviewRequest,
         onDiagnostics: recorder => {
           if (!isCurrentRun()) return;
           const currentSession = useStore.getState().session.id === sessionId;
@@ -1105,7 +1123,12 @@ export const useStore = create<ResproutStore>()((set, get) => ({
       updateNode({
         content: completed.content,
         explanation: completed.explanation || `### ${topic}`,
-        previewContent: '',
+        embeddedPreview: {
+          html: completed.content,
+          runId,
+          revision: completed.verificationSummary.artifactRevision,
+          contentHash: completed.verificationSummary.contentHash,
+        },
         pending: false,
         phase: undefined,
         fallback: false,
@@ -1133,12 +1156,12 @@ export const useStore = create<ResproutStore>()((set, get) => ({
           updateNode({
             content: previousResult.content,
             explanation: previousResult.explanation,
+            embeddedPreview: previousResult.embeddedPreview,
             reviewStatus: previousResult.reviewStatus,
             technicalStatus: previousResult.technicalStatus,
             fallback: false,
             pending: false,
             phase: undefined,
-            previewContent: '',
             cancelled: true,
             generationDiagnostic: {
               ...cancelled.diagnostic,
@@ -1155,7 +1178,6 @@ export const useStore = create<ResproutStore>()((set, get) => ({
             technicalStatus: 'inconclusive',
             pending: false,
             phase: undefined,
-            previewContent: '',
             cancelled: true,
             generationDiagnostic: cancelled.diagnostic,
             issueCodes: [],
@@ -1174,7 +1196,7 @@ export const useStore = create<ResproutStore>()((set, get) => ({
         }));
       }
     } finally {
-      updateNode({ pending: false, phase: undefined, previewContent: '' });
+      updateNode({ pending: false, phase: undefined, activeRunId: undefined, interactiveRunId: undefined, previousEmbeddedPreview: undefined });
       finishGeneration(sessionId, id, 'interactive', runId);
     }
   },
@@ -1217,6 +1239,8 @@ export const useStore = create<ResproutStore>()((set, get) => ({
 
   cancelInteractiveGeneration(id) {
     const sessionId = get().session.id;
+    const runId = get().nodes.find(node => node.id === id)?.data.interactiveRunId;
+    if (runId) void cancelInteractiveRunRequest(runId).catch(() => {});
     cancelGeneration(sessionId, id, 'interactive');
     set(state => ({
       nodes: state.nodes.map((node): ConversationNode => node.id === id
@@ -1610,6 +1634,12 @@ export const useStore = create<ResproutStore>()((set, get) => ({
       pinnedRestore: null,
     });
     void get().reconcileSession();
+    for (const node of value.nodes) {
+      if (node.data.role !== 'interactive' || !node.data.interactiveRunId) continue;
+      const sourceId = get().edges.find(edge => edge.target === node.id)?.source;
+      if (!sourceId) continue;
+      void get().generateInteractive(sourceId, node.position, node.id, null, { resume: true }).catch(() => {});
+    }
   },
 }));
 
@@ -1640,12 +1670,12 @@ function generationRunKey(sessionId: string, nodeId: string, kind: GenerationRun
   return `${sessionId}:${kind}:${nodeId}`;
 }
 
-function beginGeneration(sessionId: string, nodeId: string, kind: GenerationRunKind): { runId: string; signal: AbortSignal } {
+function beginGeneration(sessionId: string, nodeId: string, kind: GenerationRunKind, requestedRunId?: string): { runId: string; signal: AbortSignal } {
   const key = generationRunKey(sessionId, nodeId, kind);
   const existing = generationControllers.get(key);
   if (existing) existing.controller.abort();
   const controller = new AbortController();
-  const runId = `${kind}:${crypto.randomUUID()}`;
+  const runId = requestedRunId ?? `${kind}:${crypto.randomUUID()}`;
   generationControllers.set(key, { controller, runId });
   useStore.setState(state => ({
     generationRuns: { ...state.generationRuns, [key]: { sessionId, nodeId, kind, runId } },

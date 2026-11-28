@@ -1,4 +1,6 @@
 import type { DurableContextPlan } from './chat-context.ts';
+import { readEmbeddedPreviewRequest } from './embedded-preview-protocol.ts';
+import type { EmbeddedPreviewRequest, EmbeddedPreviewResult } from './embedded-preview-protocol.ts';
 
 export type ProviderKind = 'deepseek' | 'openai';
 export type ModelInput = 'text' | 'image';
@@ -142,10 +144,26 @@ export interface ChatThinkingDeltaEvent {
   delta: string;
 }
 
+export interface ChatAgentMessageEvent {
+  type: 'agent_message';
+  id: string;
+  text: string;
+  thinking: string;
+}
+
+export interface ChatPreviewRequestEvent {
+  type: 'preview_request';
+  request: EmbeddedPreviewRequest;
+}
+
 export interface ChatToolCallEvent {
   type: 'tool_call';
+  id?: string;
   name: string;
+  status?: 'running' | 'done' | 'error';
   arguments: unknown;
+  result?: unknown;
+  error?: string;
   agentTrace?: unknown;
 }
 
@@ -165,11 +183,14 @@ export interface ChatErrorEvent {
 export type ChatStreamEvent =
   | ChatTextDeltaEvent
   | ChatThinkingDeltaEvent
+  | ChatAgentMessageEvent
+  | ChatPreviewRequestEvent
   | ChatToolCallEvent
   | ChatDoneEvent
   | ChatErrorEvent;
 
 export interface ChatOptions {
+  runId?: string;
   sessionId?: string;
   requestId?: string;
   durable?: boolean;
@@ -225,10 +246,18 @@ async function responseError(response: Response): Promise<string> {
   return `请求失败（${response.status}）`;
 }
 
+function apiRequestInit(options: RequestInit = {}): RequestInit {
+  const headers = new Headers(options.headers);
+  if (options.body && !headers.has('content-type')) headers.set('content-type', 'application/json');
+  const token = typeof document === 'undefined'
+    ? ''
+    : document.querySelector<HTMLMetaElement>('meta[name="resprout-api-token"]')?.content ?? '';
+  if (token) headers.set('authorization', `Bearer ${token}`);
+  return { ...options, headers };
+}
+
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const init: RequestInit = { ...options };
-  if (options.body) init.headers = { 'content-type': 'application/json' };
-  const response = await fetch(path, init);
+  const response = await fetch(path, apiRequestInit(options));
   if (!response.ok) throw new Error(await responseError(response));
   const value: unknown = await response.json();
   return value as T;
@@ -268,11 +297,21 @@ function streamEvent(value: unknown): ChatStreamEvent | null {
       return typeof value.delta === 'string' ? { type: value.type, delta: value.delta, ...(value.replace === true ? { replace: true } : {}) } : null;
     case 'thinking_delta':
       return typeof value.delta === 'string' ? { type: value.type, delta: value.delta } : null;
+    case 'agent_message':
+      return typeof value.id === 'string' && typeof value.text === 'string' && typeof value.thinking === 'string'
+        ? { type: value.type, id: value.id, text: value.text, thinking: value.thinking }
+        : null;
+    case 'preview_request':
+      return { type: 'preview_request', request: readEmbeddedPreviewRequest(value.request) };
     case 'tool_call':
       return {
         type: 'tool_call',
+        ...(typeof value.id === 'string' ? { id: value.id } : {}),
         name: typeof value.name === 'string' ? value.name : '',
+        ...(value.status === 'running' || value.status === 'done' || value.status === 'error' ? { status: value.status } : {}),
         arguments: value.arguments,
+        ...(value.result !== undefined ? { result: value.result } : {}),
+        ...(typeof value.error === 'string' ? { error: value.error } : {}),
         ...(value.agentTrace !== undefined ? { agentTrace: value.agentTrace } : {}),
       };
     case 'done': {
@@ -295,6 +334,14 @@ function streamEvent(value: unknown): ChatStreamEvent | null {
     default:
       return null;
   }
+}
+
+export interface EmbeddedPreviewResultAck {
+  status: 'accepted' | 'duplicate';
+}
+
+export function postEmbeddedPreviewResult(result: EmbeddedPreviewResult): Promise<EmbeddedPreviewResultAck> {
+  return request<EmbeddedPreviewResultAck>('/api/interactive-preview/result', { method: 'POST', body: JSON.stringify(result) });
 }
 
 export function getProviders(): Promise<ProviderState> {
@@ -333,28 +380,8 @@ export function saveSearchConfigRequest(input: SaveSearchConfigInput): Promise<S
   return request<SearchConfig>('/api/search-config', { method: 'POST', body: JSON.stringify(input) });
 }
 
-export async function streamChat(
-  messages: readonly OutgoingChatMessage[],
-  onEvent: (event: ChatStreamEvent) => void,
-  model: ChatModelRef | null = null,
-  options: ChatOptions = {},
-  signal?: AbortSignal,
-): Promise<void> {
-  const body: ChatRequestBody = {
-    messages,
-    providerId: model?.providerId,
-    modelId: model?.modelId,
-    options,
-  };
-  const response = await fetch('/api/chat', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body),
-    ...(signal ? { signal } : {}),
-  });
-  if (!response.ok) throw new Error(await responseError(response));
+async function readChatEventStream(response: Response, onEvent: (event: ChatStreamEvent) => void): Promise<void> {
   if (!response.body) throw new Error('浏览器不支持流式响应');
-
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
@@ -382,4 +409,44 @@ export async function streamChat(
       boundary = buffer.indexOf('\n\n');
     }
   }
+}
+
+export async function resumeInteractiveRun(
+  runId: string,
+  onEvent: (event: ChatStreamEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const response = await fetch('/api/interactive-runs/resume', apiRequestInit({
+    method: 'POST',
+    body: JSON.stringify({ runId }),
+    ...(signal ? { signal } : {}),
+  }));
+  if (!response.ok) throw new Error(await responseError(response));
+  await readChatEventStream(response, onEvent);
+}
+
+export function cancelInteractiveRunRequest(runId: string): Promise<{ cancelled: boolean }> {
+  return request('/api/interactive-runs/cancel', { method: 'POST', body: JSON.stringify({ runId }) });
+}
+
+export async function streamChat(
+  messages: readonly OutgoingChatMessage[],
+  onEvent: (event: ChatStreamEvent) => void,
+  model: ChatModelRef | null = null,
+  options: ChatOptions = {},
+  signal?: AbortSignal,
+): Promise<void> {
+  const body: ChatRequestBody = {
+    messages,
+    providerId: model?.providerId,
+    modelId: model?.modelId,
+    options,
+  };
+  const response = await fetch('/api/chat', apiRequestInit({
+    method: 'POST',
+    body: JSON.stringify(body),
+    ...(signal ? { signal } : {}),
+  }));
+  if (!response.ok) throw new Error(await responseError(response));
+  await readChatEventStream(response, onEvent);
 }

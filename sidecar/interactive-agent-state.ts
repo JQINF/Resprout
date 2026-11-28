@@ -1,4 +1,5 @@
 import { hashText, normalizeInteractiveHtml } from '../src/interactive-html.ts';
+import type { EmbeddedCaptureMetadata } from '../src/embedded-preview-protocol.ts';
 import {
   INTERACTIVE_VERIFICATION_VERSION,
   type InteractiveControlDiff,
@@ -19,6 +20,7 @@ export const INTERACTIVE_AGENT_BUDGET = {
   timeoutMs: 480_000,
 } as const;
 
+export type PreviewEvidenceTrust = 'self-reported' | 'host-verified';
 export type PreviewAction = 'click' | 'set' | 'wait';
 export interface PreviewViewport { width: number; height: number }
 export interface AgentAction { action: PreviewAction; selector: string; value: string }
@@ -36,6 +38,7 @@ export interface PreviewState {
   text: string;
   width: number;
   height: number;
+  bodyStyle?: { backgroundColor: string; backgroundImage: string; padding: string };
   controls: PreviewControlState[];
   controlCount: number;
   textTruncated: boolean;
@@ -43,9 +46,12 @@ export interface PreviewState {
 }
 
 export interface PreviewObservationInput {
+  evidenceTrust: PreviewEvidenceTrust;
   state: PreviewState;
   errors: unknown[];
   image: string;
+  capture?: EmbeddedCaptureMetadata;
+  captureError?: string;
   truncated: boolean;
   truncation: string[];
   actionResult?: PreviewActionResult;
@@ -54,13 +60,14 @@ export interface PreviewObservationInput {
 export interface AgentObservation {
   observationId: string;
   at: number;
+  evidenceTrust: PreviewEvidenceTrust;
   artifactRevision: number;
   contentHash: string;
   source: 'preview' | 'act';
   state: PreviewState;
   errors: unknown[];
   viewport: PreviewViewport;
-  screenshot: { captured: boolean; deliveredToModel: boolean; bytes: number };
+  screenshot: { captured: boolean; deliveredToModel: boolean; bytes: number; capture?: EmbeddedCaptureMetadata; captureError?: string };
   truncated: boolean;
   truncation: string[];
   actionResult: PreviewActionResult | null;
@@ -71,6 +78,25 @@ export interface ArtifactIdentity {
   contentHash: string;
   createdAt: number;
   characters: number;
+}
+
+export interface InteractiveLayoutPlan {
+  pattern: 'split' | 'stack' | 'flow';
+  subjectAlign: 'center' | 'top';
+  background: 'host';
+  whitespaceIntent: string;
+}
+
+const DEFAULT_LAYOUT: InteractiveLayoutPlan = { pattern: 'split', subjectAlign: 'center', background: 'host', whitespaceIntent: '' };
+
+function layoutPlan(value: unknown): InteractiveLayoutPlan {
+  if (value === undefined) return { ...DEFAULT_LAYOUT };
+  if (!isRecord(value)) throw new Error('layout 必须是结构化的布局约定');
+  const pattern = value.pattern === 'split' || value.pattern === 'stack' || value.pattern === 'flow' ? value.pattern : null;
+  const subjectAlign = value.subjectAlign === 'center' || value.subjectAlign === 'top' ? value.subjectAlign : null;
+  if (!pattern || !subjectAlign || value.background !== 'host') throw new Error('layout 的 pattern、subjectAlign 或 background 无效');
+  if (typeof value.whitespaceIntent !== 'string' || value.whitespaceIntent.length > 500) throw new Error('whitespaceIntent 无效或过长');
+  return { pattern, subjectAlign, background: 'host', whitespaceIntent: value.whitespaceIntent };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -104,20 +130,71 @@ export function parseAgentAction(value: unknown): AgentAction {
 
 function clone<T>(value: T): T { return JSON.parse(JSON.stringify(value)) as T }
 
+export interface InteractiveAgentStateSnapshot {
+  artifacts: ArtifactIdentity[];
+  observations: AgentObservation[];
+  html: string;
+  explanation: string;
+  layout: InteractiveLayoutPlan | null;
+  submitted: boolean;
+  verificationSummary: InteractiveVerificationSummary | null;
+  observationCounter: number;
+  currentObservationId: string | null;
+  previewUnavailableReason: string;
+  actsSinceWrite: number;
+  iterationsUsed: number;
+}
+
 export class InteractiveAgentState {
   readonly artifacts: ArtifactIdentity[] = [];
   readonly observations: AgentObservation[] = [];
   html = '';
   explanation = '';
+  layout: InteractiveLayoutPlan | null = null;
   submitted = false;
   verificationSummary: InteractiveVerificationSummary | null = null;
   private observationCounter = 0;
   private currentObservationId: string | null = null;
+  private previewUnavailableReason = '';
   private actsSinceWrite = 0;
   private iterationsUsed = 0;
   private readonly vision: boolean;
 
   constructor(vision: boolean) { this.vision = vision; }
+
+  checkpoint(): InteractiveAgentStateSnapshot {
+    return clone({
+      artifacts: this.artifacts,
+      observations: this.observations,
+      html: this.html,
+      explanation: this.explanation,
+      layout: this.layout,
+      submitted: this.submitted,
+      verificationSummary: this.verificationSummary,
+      observationCounter: this.observationCounter,
+      currentObservationId: this.currentObservationId,
+      previewUnavailableReason: this.previewUnavailableReason,
+      actsSinceWrite: this.actsSinceWrite,
+      iterationsUsed: this.iterationsUsed,
+    });
+  }
+
+  restore(snapshot: InteractiveAgentStateSnapshot): void {
+    if (!Array.isArray(snapshot.artifacts) || !Array.isArray(snapshot.observations)) throw new Error('交互运行检查点无效');
+    this.artifacts.splice(0, this.artifacts.length, ...clone(snapshot.artifacts));
+    this.observations.splice(0, this.observations.length, ...clone(snapshot.observations));
+    this.html = String(snapshot.html ?? '');
+    this.explanation = String(snapshot.explanation ?? '');
+    this.layout = snapshot.layout ? clone(snapshot.layout) : null;
+    this.submitted = snapshot.submitted === true;
+    this.verificationSummary = snapshot.verificationSummary ? clone(snapshot.verificationSummary) : null;
+    this.observationCounter = Number.isSafeInteger(snapshot.observationCounter) ? snapshot.observationCounter : this.observations.length;
+    this.currentObservationId = typeof snapshot.currentObservationId === 'string' ? snapshot.currentObservationId : null;
+    this.previewUnavailableReason = String(snapshot.previewUnavailableReason ?? '');
+    this.actsSinceWrite = Number.isSafeInteger(snapshot.actsSinceWrite) ? snapshot.actsSinceWrite : 0;
+    this.iterationsUsed = Number.isSafeInteger(snapshot.iterationsUsed) ? snapshot.iterationsUsed : 0;
+  }
+
   get artifact(): ArtifactIdentity | null { return this.artifacts.at(-1) ?? null; }
   /** 当前预算周期数：首周期 + 已完成的验证驱动迭代。轮次与工具调用额度按周期数倍增。 */
   get budgetPeriod(): number { return this.iterationsUsed + 1; }
@@ -126,7 +203,8 @@ export class InteractiveAgentState {
     return observation.artifactRevision === artifact.revision && observation.contentHash === artifact.contentHash;
   }
 
-  writeArtifact(htmlValue: unknown, explanationValue: unknown): ArtifactIdentity {
+  writeArtifact(htmlValue: unknown, explanationValue: unknown, layoutValue?: unknown): ArtifactIdentity {
+    const layout = layoutPlan(layoutValue);
     if (this.artifacts.length >= INTERACTIVE_AGENT_BUDGET.writes) {
       throw new Error(`最多写入 ${INTERACTIVE_AGENT_BUDGET.writes} 个版本；如仍需修复，把剩余事项列入未确认清单`);
     }
@@ -141,17 +219,19 @@ export class InteractiveAgentState {
     if (typeof explanationValue !== 'string' || explanationValue.length > 12_000) throw new Error('知识说明无效或过长');
     this.html = html;
     this.explanation = explanationValue;
+    this.layout = layout;
     const artifact: ArtifactIdentity = { revision: this.artifacts.length + 1, contentHash: hashText(html), createdAt: Date.now(), characters: html.length };
     this.artifacts.push(artifact);
     this.actsSinceWrite = 0;
     this.currentObservationId = null;
+    this.previewUnavailableReason = '';
     this.verificationSummary = null;
     return artifact;
   }
 
   readArtifact() {
     const artifact = this.requireCurrentArtifact();
-    return { revision: artifact.revision, contentHash: artifact.contentHash, html: this.html, explanation: this.explanation };
+    return { revision: artifact.revision, contentHash: artifact.contentHash, html: this.html, explanation: this.explanation, layout: this.layout };
   }
 
   requireCurrentArtifact(): ArtifactIdentity {
@@ -167,15 +247,28 @@ export class InteractiveAgentState {
     return observation;
   }
 
+  notePreviewUnavailable(error: unknown): void {
+    const message = error instanceof Error ? error.message : String(error);
+    this.previewUnavailableReason = (message.trim() || '未知浏览器预览错误').slice(0, 1000);
+  }
+
   recordObservation(input: PreviewObservationInput, context: { source: AgentObservation['source']; deliverImage?: boolean }): AgentObservation {
     const artifact = this.requireCurrentArtifact();
+    if (context.source === 'preview') this.previewUnavailableReason = '';
     const deliverImage = context.deliverImage !== false;
     const observation: AgentObservation = {
       observationId: `observation:${++this.observationCounter}`,
-      at: Date.now(), artifactRevision: artifact.revision, contentHash: artifact.contentHash,
+      at: Date.now(), evidenceTrust: input.evidenceTrust,
+      artifactRevision: artifact.revision, contentHash: artifact.contentHash,
       source: context.source,
       state: clone(input.state), errors: clone(input.errors), viewport: { width: input.state.width, height: input.state.height },
-      screenshot: { captured: Boolean(input.image), deliveredToModel: this.vision && deliverImage && Boolean(input.image), bytes: input.image ? Math.floor(input.image.length * 3 / 4) : 0 },
+      screenshot: {
+        captured: Boolean(input.image),
+        deliveredToModel: this.vision && deliverImage && Boolean(input.image) && !input.captureError,
+        bytes: input.image ? Math.floor(input.image.length * 3 / 4) : 0,
+        ...(input.capture ? { capture: input.capture } : {}),
+        ...(input.captureError ? { captureError: input.captureError } : {}),
+      },
       truncated: input.truncated, truncation: [...input.truncation], actionResult: input.actionResult ? clone(input.actionResult) : null,
     };
     this.observations.push(observation);
@@ -220,7 +313,9 @@ export class InteractiveAgentState {
 
   submit(value: unknown): InteractiveVerificationSummary {
     const artifact = this.requireCurrentArtifact();
-    this.requirePreview();
+    const hasActionObservation = this.observations.some(item => this.sameArtifact(item, artifact) && item.source === 'act');
+    const unavailableReason = !hasActionObservation ? this.previewUnavailableReason : '';
+    if (!unavailableReason) this.requirePreview();
     if (!isRecord(value) || !isRecord(value.visualCheck) || !isRecord(value.semanticCheck) || !Array.isArray(value.unverified)) {
       throw new Error('提交必须包含 visualCheck、semanticCheck 和 unverified');
     }
@@ -232,34 +327,52 @@ export class InteractiveAgentState {
     const semanticSummary = requiredText(value.semanticCheck.summary, '语义自查说明');
     const semanticObservationIds = stringList(value.semanticCheck.observationIds ?? [], '语义观察引用', 32);
     const citedObservationIds = [...new Set([...stringList(value.observationIds ?? [], '观察引用', 32), ...semanticObservationIds])];
-    if (!citedObservationIds.length) throw new Error('提交必须引用至少一个本版本的页面观察（observationIds）');
+    if (!unavailableReason && !citedObservationIds.length) throw new Error('提交必须引用至少一个本版本的页面观察（observationIds）');
     for (const observationId of citedObservationIds) {
       const observation = this.observations.find(item => item.observationId === observationId);
       if (!observation) throw new Error(`观察不存在：${observationId}`);
       if (!this.sameArtifact(observation, artifact)) throw new Error(`不能引用旧版本的观察：${observationId}`);
     }
-    if (!citedObservationIds.some(id => this.observations.find(item => item.observationId === id)?.source === 'act')) {
+    if (!unavailableReason && !citedObservationIds.some(id => this.observations.find(item => item.observationId === id)?.source === 'act')) {
       throw new Error('提交必须引用至少一张操作之后的观察：先 preview 全新加载，再用 act 实际操作关键路径');
     }
 
     const unverified = value.unverified.map(item => requiredText(item, '未验证项', 1000));
     const addUnverified = (item: string): void => { if (!unverified.includes(item)) unverified.push(item); };
-    const imageEvidence = this.observations.some(item => this.sameArtifact(item, artifact) && item.screenshot.deliveredToModel);
-    const actionImageEvidence = this.observations.some(item => this.sameArtifact(item, artifact) && item.source === 'act' && item.screenshot.deliveredToModel);
+    if (unavailableReason) addUnverified(`浏览器自查不可用：${unavailableReason}；本次未完成完整 preview/act 操作验证`);
+    const current = this.observations.filter(item => this.sameArtifact(item, artifact));
+    const selfReported = current.some(item => item.evidenceTrust === 'self-reported');
+    if (selfReported) addUnverified('页面自报的 DOM、动作结果、控件差分和截图未经过独立可信通道确认');
+    const imageEvidence = current.some(item => item.screenshot.deliveredToModel);
+    const actionImageEvidence = current.some(item => item.source === 'act' && item.screenshot.deliveredToModel);
+    const trustedActionImageEvidence = current.some(item => item.source === 'act' && item.evidenceTrust === 'host-verified' && item.screenshot.deliveredToModel);
+    const captureError = current.findLast(item => item.screenshot.captureError)?.screenshot.captureError;
+    if (captureError) addUnverified(`内置截图失败：${captureError}；DOM 操作观察仍然保留`);
     if (!this.vision) {
       addUnverified('视觉检查未执行：当前模型没有图片输入能力');
       if (visualStatus === 'completed') throw new Error('当前模型没有图片输入能力，视觉自查不能记为 completed');
     } else if (visualStatus === 'completed' && !actionImageEvidence) {
       throw new Error('视觉自查记为 completed 需要当前版本至少一张操作之后实际送达的截图');
+    } else if (visualStatus === 'completed' && !trustedActionImageEvidence) {
+      throw new Error('视觉自查记为 completed 需要可信通道采集的操作后截图；页面自报截图只能记为 inconclusive');
     }
     const diff = this.controlDiff();
-    if (diff && diff.changed.length === 0) addUnverified('程序差分未观察到任何控件值或文字变化，交互是否真正响应未被程序确认');
+    if (diff && diff.changed.length === 0) addUnverified(`${selfReported ? '页面自报差分' : '程序差分'}未观察到任何控件值或文字变化，交互是否真正响应未被确认`);
 
+    const visualObservation = current.findLast(item => item.screenshot.deliveredToModel);
+    const capture = current.findLast(item => item.screenshot.deliveredToModel && item.screenshot.capture)?.screenshot.capture;
     const summary: InteractiveVerificationSummary = {
       version: INTERACTIVE_VERIFICATION_VERSION,
       artifactRevision: artifact.revision,
       contentHash: artifact.contentHash,
-      visualCheck: { status: visualStatus, summary: visualSummary, imageEvidence },
+      observationTrust: selfReported ? 'self-reported' : current.length ? 'host-verified' : 'none',
+      visualCheck: {
+        status: visualStatus,
+        summary: visualSummary,
+        imageEvidence,
+        evidenceTrust: visualObservation?.evidenceTrust ?? 'none',
+        ...(capture ? { capture } : {}),
+      },
       semanticCheck: { status: semanticStatus, summary: semanticSummary, observationIds: semanticObservationIds },
       controlDiff: diff,
       unverified,

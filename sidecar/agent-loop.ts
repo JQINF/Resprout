@@ -20,6 +20,7 @@ import { FETCH_TOOLS, messagesNeedFetch, runFetchTool } from './web-fetch.ts';
 import { ANSWER_SYSTEM_PROMPT } from './answer-discipline.ts';
 import { estimateTextTokens } from '../src/context-budget.ts';
 import type { DurableContextPlan } from '../src/chat-context.ts';
+import type { EmbeddedPreviewRequest } from '../src/embedded-preview-protocol.ts';
 
 export const SEARCH_SYSTEM_PROMPT = [
   '你已接入联网搜索能力，两个工具：',
@@ -88,6 +89,7 @@ export interface StreamAnswerOptions {
 }
 
 export interface ChatRequestOptions extends StreamAnswerOptions {
+  runId?: string;
   purpose?: string;
   sessionId?: string;
   requestId?: string;
@@ -117,10 +119,26 @@ export type ChatDeltaEvent = {
   partial?: AssistantMessage;
 };
 
+export interface AgentMessageEvent {
+  type: 'agent_message';
+  id: string;
+  text: string;
+  thinking: string;
+}
+
+export interface PreviewRequestEvent {
+  type: 'preview_request';
+  request: EmbeddedPreviewRequest;
+}
+
 export interface ToolCallEvent {
   type: 'tool_call';
+  id?: string;
   name: string;
+  status?: 'running' | 'done' | 'error';
   arguments: unknown;
+  result?: unknown;
+  error?: string;
   agentTrace?: unknown;
 }
 
@@ -140,7 +158,7 @@ export interface ErrorEvent {
   agentTrace?: unknown;
 }
 
-export type ChatEvent = ChatDeltaEvent | ToolCallEvent | DoneEvent | ErrorEvent;
+export type ChatEvent = ChatDeltaEvent | AgentMessageEvent | PreviewRequestEvent | ToolCallEvent | DoneEvent | ErrorEvent;
 
 export type ChatEventSink = (event: ChatEvent) => void | Promise<void>;
 

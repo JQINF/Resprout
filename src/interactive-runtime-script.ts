@@ -118,7 +118,8 @@ declare const __RESPROUT_PROTOCOL__: {
   }
 
   var CONFIG = readConfig() as RuntimeConfig;
-  var TESTING = Boolean(CONFIG);
+  var EMBEDDED = Boolean(CONFIG && CONFIG.mode === 'embedded');
+  var TESTING = Boolean(CONFIG) && !EMBEDDED;
 
   // 离屏验收 iframe 不保证产生原生帧；页面常用 requestAnimationFrame 做首屏绘制。
   // 只在验收模式包裹 rAF：优先原生帧，同时用 32ms 计时器兜底，保证 callback 只执行一次。
@@ -188,6 +189,8 @@ declare const __RESPROUT_PROTOCOL__: {
   var finished = false;
   var sequence = 0;
   var firstError: ErrorInfo | null = null;
+  var embeddedErrors: ErrorInfo[] = [];
+  var embeddedErrorCount = 0;
   var activeAction: ActiveAction | null = null;
   var issues: Issue[] = [];
   var evidence: RuntimeEvidence = {
@@ -200,7 +203,7 @@ declare const __RESPROUT_PROTOCOL__: {
   };
 
   function post(type: string, payload?: Record<string, AnyValue>): void {
-    if (!TESTING) return;
+    if (!TESTING && !EMBEDDED) return;
     sequence += 1;
     var message: Record<string, AnyValue> = {
       protocolVersion: PROTOCOL.version,
@@ -386,6 +389,10 @@ declare const __RESPROUT_PROTOCOL__: {
 
   function recordError(error: AnyValue, message: string, line: number, column: number): ErrorInfo {
     var text = String(message || (error && error.message) || '页面脚本运行失败');
+    if (EMBEDDED) {
+      embeddedErrorCount += 1;
+      if (embeddedErrors.length < 20) embeddedErrors.push({ message: text.slice(0, 800), diagnostics: errorDiagnostics(error, text, line, column) });
+    }
     if (firstError) return firstError;
     firstError = {
       message: text.slice(0, 800),
@@ -1691,6 +1698,118 @@ declare const __RESPROUT_PROTOCOL__: {
     }
   }
 
+  async function captureEmbedded(): Promise<AnyValue> {
+    if (!HOST.htmlToImage || typeof HOST.htmlToImage.toPng !== 'function') return { image: '', captureError: '当前文档未提供 html-to-image' };
+    try {
+      if (document.fonts && document.fonts.ready) await document.fonts.ready;
+      var dataUrl = String(await HOST.htmlToImage.toPng(document.body, {
+        backgroundColor: '#ffffff', pixelRatio: 1, width: 1200, height: 800,
+        canvasWidth: 1200, canvasHeight: 800, skipAutoScale: true
+      }));
+      var image = dataUrl.slice(dataUrl.indexOf(',') + 1);
+      if (!image || Math.floor(image.length * 3 / 4) > 2 * 1024 * 1024) throw new Error('截图超过 2 MiB 或内容为空');
+      return {
+        image: image,
+        capture: { captureSource: 'embedded-iframe', captureMethod: 'html-to-image', native: false, width: 1200, height: 800 }
+      };
+    } catch (error) {
+      return { image: '', captureError: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  function embeddedObservation(actionResult?: AnyValue): AnyValue {
+    var text = String(document.body ? document.body.innerText || '' : '');
+    var controls = Array.from(document.querySelectorAll('input,select,button,textarea'));
+    var visible = function (element: Element): boolean {
+      var style = getComputedStyle(element);
+      return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0' && element.getClientRects().length > 0;
+    };
+    return {
+      state: {
+        text: text.slice(0, 8000), width: window.innerWidth, height: window.innerHeight,
+        bodyStyle: {
+          backgroundColor: getComputedStyle(document.body).backgroundColor,
+          backgroundImage: getComputedStyle(document.body).backgroundImage,
+          padding: getComputedStyle(document.body).padding
+        },
+        controlCount: controls.length, textTruncated: text.length > 8000, controlsTruncated: controls.length > 20,
+        controls: controls.slice(0, 20).map(function (element) {
+          var control = element as HTMLInputElement;
+          return { id: control.id, tag: control.tagName, value: 'value' in control ? String(control.value) : '', text: (control.textContent || '').slice(0, 100), visible: visible(control) };
+        })
+      },
+      errors: embeddedErrors.slice(0, 20),
+      truncated: text.length > 8000 || controls.length > 20 || embeddedErrorCount > 20,
+      truncation: [
+        ...(text.length > 8000 ? ['可见文字超过 8000 字符'] : []),
+        ...(controls.length > 20 ? ['控件仅记录前 20 个，共 ' + controls.length + ' 个'] : []),
+        ...(embeddedErrorCount > 20 ? ['异常仅记录前 20 条'] : [])
+      ],
+      ...(actionResult ? { actionResult: actionResult } : {})
+    };
+  }
+
+  async function executeEmbedded(request: AnyValue): Promise<void> {
+    try {
+      var actionResult: AnyValue = undefined;
+      if (request.action === 'act') {
+        var input = request.actionInput || {};
+        if (input.action === 'wait') {
+          var duration = Number(input.value);
+          if (!Number.isFinite(duration) || !Number.isInteger(duration) || duration < 0 || duration > 2000) throw new Error('wait 必须是 0–2000 毫秒的整数');
+          var waitStarted = now();
+          await delay(duration);
+          actionResult = { requestedValue: String(input.value), actualValue: '', inputStatus: 'not_applicable', actualWaitMs: now() - waitStarted };
+        } else {
+          var elements = Array.from(document.querySelectorAll(String(input.selector)));
+          if (elements.length !== 1) throw new Error('目标必须唯一');
+          var element = elements[0] as HTMLInputElement;
+          if (input.action === 'click') {
+            element.click();
+            actionResult = { requestedValue: String(input.value ?? ''), actualValue: 'value' in element ? String(element.value) : '', inputStatus: 'not_applicable', actualWaitMs: null };
+          } else if (input.action === 'set') {
+            if (['INPUT', 'SELECT', 'TEXTAREA'].indexOf(element.tagName) < 0) throw new Error('不是输入控件');
+            var requested = String(input.value ?? '');
+            element.value = requested;
+            var assigned = String(element.value);
+            element.dispatchEvent(new Event('input', { bubbles: true }));
+            element.dispatchEvent(new Event('change', { bubbles: true }));
+            actionResult = { requestedValue: requested, actualValue: String(element.value), inputStatus: assigned === requested ? 'unchanged' : (requested !== '' && assigned === '' ? 'rejected' : 'normalized'), actualWaitMs: null };
+          } else {
+            throw new Error('不支持的操作');
+          }
+        }
+      }
+      if (request.action === 'load' || request.actionInput.action !== 'wait') await delay(700);
+      var observation = embeddedObservation(actionResult);
+      var captured = await captureEmbedded();
+      post(MSG.embeddedPreviewResult, {
+        requestId: request.requestId, revision: CONFIG.revision, contentHash: CONFIG.contentHash,
+        state: observation.state, errors: observation.errors, truncated: observation.truncated, truncation: observation.truncation,
+        ...(observation.actionResult ? { actionResult: observation.actionResult } : {}),
+        image: captured.image, ...(captured.capture ? { capture: captured.capture } : {}),
+        ...(captured.captureError ? { captureError: captured.captureError } : {})
+      });
+    } catch (error) {
+      post(MSG.embeddedPreviewError, {
+        requestId: request.requestId, revision: CONFIG.revision, contentHash: CONFIG.contentHash,
+        error: error instanceof Error ? error.message : String(error)
+      });
+    }
+  }
+
+  var embeddedHandled: Record<string, boolean> = {};
+  function onEmbeddedMessage(event: MessageEvent): void {
+    if (!EMBEDDED || event.source !== window.parent) return;
+    var request = event.data as AnyValue;
+    if (!request || request.type !== MSG.embeddedPreviewRequest) return;
+    if (request.runId !== CONFIG.runId || Number(request.revision) !== Number(CONFIG.revision) || request.contentHash !== CONFIG.contentHash) return;
+    if (typeof request.requestId !== 'string' || embeddedHandled[request.requestId]) return;
+    if (request.action !== 'load' && request.action !== 'act') return;
+    embeddedHandled[request.requestId] = true;
+    void executeEmbedded(request);
+  }
+
   function initialize() {
     if (initialized) return;
     try {
@@ -1726,10 +1845,10 @@ declare const __RESPROUT_PROTOCOL__: {
       viewport = { width: window.innerWidth, height: window.innerHeight };
       render();
       ensureContrast();
-      if (TESTING) {
-        post(MSG.pageReady, { readyState: document.readyState, width: window.innerWidth, height: window.innerHeight });
-        setTimeout(function () { runValidation(); }, 0);
+      if (TESTING || EMBEDDED) {
+        post(MSG.pageReady, { readyState: document.readyState, width: window.innerWidth, height: window.innerHeight, revision: CONFIG.revision, contentHash: CONFIG.contentHash });
       }
+      if (TESTING) setTimeout(function () { runValidation(); }, 0);
     } catch (error) {
       var initMessage = error instanceof Error ? error.message : String(error);
       recordError(error, initMessage, 0, 0);
@@ -1740,6 +1859,8 @@ declare const __RESPROUT_PROTOCOL__: {
       }
     }
   }
+
+  window.addEventListener('message', onEmbeddedMessage);
 
   window.addEventListener('message', function (event) {
     if (!event.data || event.data.type !== MSG.resize) return;

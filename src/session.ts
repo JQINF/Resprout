@@ -131,7 +131,7 @@ export function interactiveSplitFromSize(nodeWidth: number, nodeHeight: number, 
   return clampSplitRatio((frameHeight * INTERACTIVE_ASPECT_RATIO) / innerWidth);
 }
 
-export const DEFAULT_INTERACTIVE_SIZE = interactiveNodeSize(960);
+export const DEFAULT_INTERACTIVE_SIZE = interactiveNodeSize(1200);
 
 export type SessionTemplate = 'learning' | 'project';
 
@@ -224,6 +224,32 @@ export interface GenerationDiagnostic {
 
 export type ReviewStatus = 'reviewed' | 'skipped' | 'failed';
 
+export interface EmbeddedPreviewState {
+  html: string;
+  runId: string;
+  revision: number;
+  contentHash: string;
+}
+
+export interface InteractiveAgentMessageActivity {
+  id: string;
+  kind: 'message';
+  text: string;
+  thinking: string;
+}
+
+export interface InteractiveAgentToolActivity {
+  id: string;
+  kind: 'tool';
+  name: string;
+  status: 'running' | 'done' | 'error';
+  arguments: unknown;
+  result?: unknown;
+  error?: string;
+}
+
+export type InteractiveAgentActivity = InteractiveAgentMessageActivity | InteractiveAgentToolActivity;
+
 export type ConversationNodeData = {
   nodeType: NodeType;
   role: NodeRole;
@@ -248,7 +274,11 @@ export type ConversationNodeData = {
   usage?: Usage | null;
   /** 正在生成的阶段：generation → experiment → check；仅进行中显示。 */
   phase?: 'generation' | 'experiment' | 'check';
-  previewContent?: string;
+  agentActivities?: InteractiveAgentActivity[];
+  embeddedPreview?: EmbeddedPreviewState;
+  activeRunId?: string;
+  interactiveRunId?: string;
+  previousEmbeddedPreview?: EmbeddedPreviewState | null;
   fallback?: boolean;
   reviewStatus?: ReviewStatus;
   verificationSummary?: InteractiveVerificationSummary;
@@ -316,6 +346,32 @@ function isModelSelection(value: unknown): value is ModelSelection {
   return isRecord(value) && typeof value.providerId === 'string' && typeof value.modelId === 'string';
 }
 
+function restoredEmbeddedPreview(value: unknown): EmbeddedPreviewState | undefined {
+  if (!isRecord(value) || typeof value.html !== 'string' || typeof value.runId !== 'string'
+    || typeof value.contentHash !== 'string' || !isFiniteNumber(value.revision) || value.revision < 1) return undefined;
+  return { html: value.html, runId: value.runId, revision: Math.floor(value.revision), contentHash: value.contentHash };
+}
+
+function restoredAgentActivities(value: unknown): InteractiveAgentActivity[] {
+  if (!Array.isArray(value)) return [];
+  return value.slice(0, 200).flatMap<InteractiveAgentActivity>(item => {
+    if (!isRecord(item) || typeof item.id !== 'string') return [];
+    if (item.kind === 'message') return [{
+      id: item.id, kind: 'message' as const,
+      text: typeof item.text === 'string' ? item.text : '',
+      thinking: typeof item.thinking === 'string' ? item.thinking : '',
+    }];
+    if (item.kind !== 'tool' || typeof item.name !== 'string') return [];
+    return [{
+      id: item.id, kind: 'tool' as const, name: item.name,
+      status: item.status === 'running' || item.status === 'error' ? item.status : 'done' as const,
+      arguments: item.arguments,
+      ...(item.result !== undefined ? { result: item.result } : {}),
+      ...(typeof item.error === 'string' ? { error: item.error } : {}),
+    }];
+  });
+}
+
 function isUsage(value: unknown): value is Usage {
   if (!isRecord(value)) return false;
   for (const key of ['input', 'output', 'cacheRead', 'cacheWrite', 'reasoning', 'totalTokens'] as const) {
@@ -369,6 +425,12 @@ export function exportSessionSnapshot(session: Session, nodes: ConversationNode[
         recoveryStatus: node.data.recoveryStatus ?? null,
         reviewStatus: node.data.reviewStatus ?? null,
         verificationSummary: node.data.verificationSummary ?? null,
+        ...(node.data.interactiveRunId ? {
+          interactiveRunId: node.data.interactiveRunId,
+          embeddedPreview: node.data.embeddedPreview ?? null,
+          previousEmbeddedPreview: node.data.previousEmbeddedPreview ?? null,
+          agentActivities: node.data.agentActivities ?? [],
+        } : {}),
         reviewAdvisories: node.data.reviewAdvisories ?? [],
         content: node.data.content,
         title: node.data.title ?? null,
@@ -500,6 +562,12 @@ export function importSession(text: string): SessionSnapshot {
         ? node.reviewAdvisories.filter((item): item is string => typeof item === 'string').slice(0, 20)
         : [];
       const verificationSummary = sanitizeInteractiveVerificationSummary(node.verificationSummary);
+      const interactiveRunId = interactive && status === 'interrupted' && typeof node.interactiveRunId === 'string'
+        && /^[A-Za-z0-9:_-]{1,160}$/.test(node.interactiveRunId) ? node.interactiveRunId : undefined;
+      const embeddedPreview = interactiveRunId ? restoredEmbeddedPreview(node.embeddedPreview) : undefined;
+      const previousEmbeddedPreview = interactiveRunId
+        ? node.previousEmbeddedPreview === null ? null : restoredEmbeddedPreview(node.previousEmbeddedPreview) ?? null
+        : undefined;
       return {
         id: imported.id,
         type: interactive ? 'interactive' : reference ? (node.assetKind === 'image' ? 'image' : 'pdf') : multi ? 'multi' : 'conversation',
@@ -529,12 +597,16 @@ export function importSession(text: string): SessionSnapshot {
           models: multi ? restoredModelSelections(node.models) : undefined,
           generationKind,
           usage: isUsage(node.usage) ? node.usage : null,
-          pending: false,
-          phase: undefined,
-          previewContent: '',
-          fallback: status === 'fallback',
+          pending: Boolean(interactiveRunId),
+          phase: interactiveRunId ? 'generation' : undefined,
+          embeddedPreview,
+          activeRunId: interactiveRunId,
+          interactiveRunId,
+          previousEmbeddedPreview,
+          agentActivities: interactiveRunId ? restoredAgentActivities(node.agentActivities) : undefined,
+          fallback: interactiveRunId ? false : status === 'fallback',
           // 问题节点本身不会生成失败；旧存档可能把回答的失败记在问题上，恢复时不还原该横幅。
-          error: status === 'failed' && role !== 'user' ? (summary || '此卡片上次生成失败，请重新生成') : status === 'interrupted' ? '生成在会话保存时中断，请重新生成' : '',
+          error: interactiveRunId ? '' : status === 'failed' && role !== 'user' ? (summary || '此卡片上次生成失败，请重新生成') : status === 'interrupted' ? '生成在会话保存时中断，请重新生成' : '',
           generationDiagnostic: summary ? { stage: 'restored', attempts: 0, durationMs: 0, summary, ...(technicalStatus ? { technicalStatus } : {}) } : null,
           technicalStatus,
           recoveryStatus,

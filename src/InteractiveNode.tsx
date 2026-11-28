@@ -1,9 +1,9 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
 import { Handle, Position } from '@xyflow/react';
 import type { NodeProps } from '@xyflow/react';
 import MarkdownContent from './Markdown.tsx';
-import { buildInteractiveDocument } from './interactive-runtime.ts';
+import EmbeddedInteractiveFrame from './EmbeddedInteractiveFrame.tsx';
 import type { InteractiveScopedCheckSummary } from './interactive-verification.ts';
 import { INTERACTIVE_MESSAGE_TYPES } from './interactive-protocol.ts';
 import NodeResizeCorners from './NodeResizeCorners.tsx';
@@ -15,7 +15,7 @@ import {
   interactiveNodeSize,
   interactiveSplitFromSize,
 } from './session.ts';
-import type { ConversationNode, ConversationNodeData } from './session.ts';
+import type { ConversationNode, ConversationNodeData, InteractiveAgentActivity, InteractiveAgentToolActivity } from './session.ts';
 import { formatNodeTime, styleDimension } from './node-utils.ts';
 import { useNodeResizeState } from './use-node-resize-state.ts';
 import { useNodeScrollPosition } from './use-node-scroll-position.ts';
@@ -57,19 +57,86 @@ function ScopedCheckView({ title, check }: { title: string; check?: InteractiveS
 }
 
 const GENERATION_PHASE_LABEL: Record<string, { title: string; detail: string }> = {
-  generation: { title: '正在制作交互内容…', detail: 'agent 正在制作页面与知识说明' },
-  experiment: { title: '正在自查交互效果…', detail: '在真实浏览器中操作并核对截图与语义一致性' },
+  generation: { title: 'Agent 正在制作交互内容…', detail: '模型输出、工具调用和执行结果会实时显示' },
+  experiment: { title: 'Agent 正在自查交互效果…', detail: '页面仅供预览，Agent 的操作与观察会实时显示' },
   check: { title: '正在检查运行状态…', detail: '确认页面能加载、首屏有可见内容且没有脚本错误' },
 };
+
+const TOOL_ACTIVITY_LABEL: Record<string, string> = {
+  write_artifact: '写入作品',
+  read_artifact: '回读作品',
+  preview: '加载页面预览',
+  act: '操作自查页面',
+  submit_artifact: '提交自查结论',
+};
+
+function activityValue(value: unknown, limit = 2400): string {
+  let text: string;
+  if (typeof value === 'string') text = value;
+  else {
+    try { text = JSON.stringify(value, null, 2) ?? String(value); } catch { text = String(value); }
+  }
+  return text.length > limit ? `${text.slice(0, limit)}\n… 后续 ${text.length - limit} 字符已省略` : text;
+}
+
+function activityArguments(activity: InteractiveAgentToolActivity): Record<string, unknown> {
+  return typeof activity.arguments === 'object' && activity.arguments !== null && !Array.isArray(activity.arguments)
+    ? activity.arguments as Record<string, unknown>
+    : {};
+}
+
+function toolActivitySummary(activity: InteractiveAgentToolActivity): string {
+  const args = activityArguments(activity);
+  switch (activity.name) {
+    case 'write_artifact': return `写入完整 HTML 与知识说明，HTML 约 ${String(args.htmlCharacters ?? 0)} 字符`;
+    case 'read_artifact': return '读取当前版本源码与知识说明，核对需要修改的内容';
+    case 'preview': return '在 1200×800 视口全新加载当前作品，采集首屏状态与截图';
+    case 'act': {
+      const action = String(args.action ?? '操作');
+      const selector = String(args.selector ?? '');
+      const value = String(args.value ?? '');
+      return `执行 ${action}${selector ? `：${selector}` : ''}${value ? `，值：${value}` : ''}`;
+    }
+    case 'submit_artifact': return '提交视觉、语义自查结论与未确认事项';
+    default: return `调用 ${activity.name}`;
+  }
+}
+
+function AgentActivityView({ activity }: { activity: InteractiveAgentActivity }) {
+  if (activity.kind === 'message') {
+    return (
+      <article className="interactive-agent-message">
+        <div className="interactive-agent-activity-head"><strong>Agent 实时输出</strong></div>
+        {activity.thinking && <section><h4>思考</h4><pre>{activity.thinking}</pre></section>}
+        {activity.text && <section><h4>回复</h4><pre>{activity.text}</pre></section>}
+      </article>
+    );
+  }
+  const statusLabel = activity.status === 'running' ? '执行中' : activity.status === 'done' ? '已完成' : '失败';
+  return (
+    <article className={`interactive-agent-tool is-${activity.status}`}>
+      <div className="interactive-agent-activity-head">
+        <span className="interactive-agent-status-dot" />
+        <strong>{TOOL_ACTIVITY_LABEL[activity.name] ?? activity.name}</strong>
+        <span>{statusLabel}</span>
+      </div>
+      <p>{toolActivitySummary(activity)}</p>
+      {activity.error && <div className="interactive-agent-tool-error">{activity.error}</div>}
+      <details>
+        <summary>参数与结果</summary>
+        <pre>{activityValue({ arguments: activity.arguments, ...(activity.result !== undefined ? { result: activity.result } : {}), ...(activity.error !== undefined ? { error: activity.error } : {}) })}</pre>
+      </details>
+    </article>
+  );
+}
 
 export default function InteractiveNode({ id, data, selected }: NodeProps<ConversationNode>) {
   const regenerateInteractive = useStore(state => state.regenerateInteractive);
   const cancelInteractiveGeneration = useStore(state => state.cancelInteractiveGeneration);
   const exportInteractiveDiagnostic = useStore(state => state.exportInteractiveDiagnostic);
-  const srcDoc = useMemo(() => buildInteractiveDocument(data.content), [data.content]);
-  const previewDoc = useMemo(() => data.previewContent ? buildInteractiveDocument(data.previewContent) : '', [data.previewContent]);
   const frameRef = useRef<HTMLDivElement>(null);
   const explanationRef = useRef<HTMLDivElement>(null);
+  const activityFeedRef = useRef<HTMLDivElement>(null);
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const [frameSize, setFrameSize] = useState({ width: 0, height: 0 });
   const [splitRatio, setSplitRatio] = useState(DEFAULT_INTERACTIVE_SPLIT_RATIO);
@@ -88,7 +155,13 @@ export default function InteractiveNode({ id, data, selected }: NodeProps<Conver
   // 展示 iframe 在检查窗口之后出现的错误：只提示具体错误和重新生成入口，不自动开启修复。
   useEffect(() => {
     setFrameError(null);
-  }, [data.content]);
+  }, [data.content, data.embeddedPreview?.html]);
+
+  useEffect(() => {
+    const feed = activityFeedRef.current;
+    if (!feed || !data.pending) return;
+    feed.scrollTop = feed.scrollHeight;
+  }, [data.agentActivities, data.pending, data.embeddedPreview]);
 
   useLayoutEffect(() => {
     if (!frameError) {
@@ -127,14 +200,6 @@ export default function InteractiveNode({ id, data, selected }: NodeProps<Conver
   function syncSplitRatio(width: number, height: number) {
     setSplitRatio(interactiveSplitFromSize(width, height, topInsetRef.current));
   }
-
-  function notifyFrameResize() {
-    iframeRef.current?.contentWindow?.postMessage({ type: 'resprout:resize', ...frameSize }, '*');
-  }
-
-  useEffect(() => {
-    notifyFrameResize();
-  }, [frameSize, srcDoc]);
 
   // 统一几何入口：初始挂载、存档恢复、错误条出现/消失时，把节点尺寸归一到
   // “iframe 视口 3:2 + 外层装饰预留”。旧的非规范存档尺寸会被温和归一化，内容与分栏偏好保留。
@@ -182,7 +247,7 @@ export default function InteractiveNode({ id, data, selected }: NodeProps<Conver
       const { width, height } = entry.contentRect;
       // 零尺寸（隐藏/未挂载）延迟绘制与通知，不回写 NaN。
       if (width < 0.5 || height < 0.5) return;
-      const next = { width: Math.round(width), height: Math.round(height) };
+      const next = { width, height };
       pending = next;
       if (frame !== null) return;
       frame = requestAnimationFrame(() => {
@@ -199,7 +264,9 @@ export default function InteractiveNode({ id, data, selected }: NodeProps<Conver
       if (frame !== null) cancelAnimationFrame(frame);
       pending = null;
     };
-  }, [data.content]);
+  }, [data.content, data.embeddedPreview?.html]);
+
+  const hasEmbeddedFrame = Boolean(data.pending || data.embeddedPreview || data.content);
 
   return (
     <>
@@ -233,23 +300,28 @@ export default function InteractiveNode({ id, data, selected }: NodeProps<Conver
         <NodeCard className="interactive-card">
           <div className="interactive-split" style={{ '--interactive-left': `${splitRatio * 100}%` } as CSSProperties}>
             <section className="interactive-demo" aria-label="交互演示">
-              {data.pending ? (
-                <div className={`interactive-status generating${data.previewContent ? ' has-preview' : ''}`} role="status">
-                  {data.previewContent && <iframe
-                    className="interactive-generation-preview"
-                    title="静态生成预览，待运行检查"
-                    srcDoc={previewDoc}
-                    sandbox=""
-                    aria-hidden="true"
-                    tabIndex={-1}
-                    referrerPolicy="no-referrer"
-                  />}
-                  <div className="interactive-generation-overlay">
-                    <span className="interactive-spinner" aria-hidden="true" />
-                    <strong>{GENERATION_PHASE_LABEL[data.phase ?? 'generation'].title}</strong>
-                    <span>{GENERATION_PHASE_LABEL[data.phase ?? 'generation'].detail}</span>
+              {hasEmbeddedFrame ? (
+                <>
+                  {frameError && (
+                    <div ref={errorBarRef} className="interactive-frame-error" role="alert">
+                      <strong>交互页面运行出错</strong>
+                      <span>{frameError.message}</span>
+                      <button type="button" className="nodrag" disabled={data.pending} onClick={() => void regenerateInteractive(id)}>重新生成</button>
+                    </div>
+                  )}
+                  <div className={`interactive-workspace${data.pending ? ' is-generating' : ''}`} key="embedded-workspace">
+                    <div className="embedded-frame-stage">
+                      <EmbeddedInteractiveFrame id={id} data={data} frameRef={frameRef} iframeRef={iframeRef} frameSize={frameSize} />
+                    </div>
                   </div>
-                </div>
+                  {!data.pending && (data.error || data.fallback || data.cancelled) && (
+                    <div className={`embedded-result-status${data.technicalStatus === 'fail' || data.error ? ' failed' : ''}`} role={data.error ? 'alert' : 'status'}>
+                      <strong>{data.cancelled ? '本次生成已取消' : data.error ? '交互内容生成失败' : failureTitle(data)}</strong>
+                      <span>{data.error || (data.cancelled ? '可调整要求后重试。' : failureDescription(data))}</span>
+                      {!data.error && data.generationDiagnostic?.summary && <span className="interactive-diagnostic">原因：{data.generationDiagnostic.summary}</span>}
+                    </div>
+                  )}
+                </>
               ) : data.error ? (
                 <div className="interactive-status failed" role="alert">
                   <strong>交互内容生成失败</strong>
@@ -261,46 +333,35 @@ export default function InteractiveNode({ id, data, selected }: NodeProps<Conver
                   <span>{failureDescription(data)}</span>
                   {data.generationDiagnostic?.summary && <span className="interactive-diagnostic">原因：{data.generationDiagnostic.summary}</span>}
                 </div>
-              ) : data.content ? (
-                <>
-                  {frameError && (
-                    <div ref={errorBarRef} className="interactive-frame-error" role="alert">
-                      <strong>交互页面运行出错</strong>
-                      <span>{frameError.message}</span>
-                      <button
-                        type="button"
-                        className="nodrag"
-                        disabled={data.pending}
-                        onClick={() => void regenerateInteractive(id)}
-                      >重新生成</button>
-                    </div>
-                  )}
-                  <div ref={frameRef} className="interactive-frame-wrap nodrag">
-                    <iframe
-                      ref={iframeRef}
-                      className="interactive-frame"
-                      title={data.title ? `${data.title} · 交互解释` : '交互解释'}
-                      srcDoc={srcDoc}
-                      width={frameSize.width || undefined}
-                      height={frameSize.height || undefined}
-                      sandbox="allow-scripts"
-                      referrerPolicy="no-referrer"
-                      onLoad={notifyFrameResize}
-                    />
-                  </div>
-                </>
               ) : (
                 <div className="interactive-status"><span>暂无交互内容</span></div>
               )}
             </section>
             <aside className="interactive-explanation nodrag nowheel">
-              <div className="interactive-explanation-head">知识点说明</div>
-              <div ref={explanationRef} className="interactive-explanation-content nowheel">
-                {data.explanation
-                  ? <MarkdownContent content={data.explanation} />
-                  : <span className={`interactive-explanation-empty${data.pending ? ' is-pending' : ''}`}>{data.pending ? '正在生成知识点说明…' : '暂无知识点说明'}</span>}
-              </div>
-              {data.verificationSummary && (
+              <div className="interactive-explanation-head">{data.pending ? 'Agent 运行状态' : '知识点说明'}</div>
+              {data.pending && (
+                <div className="embedded-agent-panel">
+                  <div className="interactive-generation-heading" role="status">
+                    <span className="interactive-spinner" aria-hidden="true" />
+                    <div>
+                      <strong>{GENERATION_PHASE_LABEL[data.phase ?? 'generation'].title}</strong>
+                      <span>{GENERATION_PHASE_LABEL[data.phase ?? 'generation'].detail}</span>
+                    </div>
+                  </div>
+                  <div className="interactive-agent-feed nowheel nodrag" ref={activityFeedRef} aria-label="Agent 实时制作过程">
+                    {data.agentActivities?.length
+                      ? data.agentActivities.map(activity => <AgentActivityView key={activity.id} activity={activity} />)
+                      : <div className="interactive-agent-waiting">正在准备请求，等待 Agent 输出…</div>}
+                  </div>
+                </div>
+              )}
+              {!data.pending && <>
+                <div ref={explanationRef} className="interactive-explanation-content nowheel">
+                  {data.explanation
+                    ? <MarkdownContent content={data.explanation} />
+                    : <span className="interactive-explanation-empty">暂无知识点说明</span>}
+                </div>
+                {data.verificationSummary && (
                 <details className="interactive-verification">
                   <summary>验证记录 · {data.verificationSummary.unverified.length ? `${data.verificationSummary.unverified.length} 项未确认` : 'Agent 已自查这些状态'}</summary>
                   <div className="interactive-verification-body">
@@ -308,7 +369,13 @@ export default function InteractiveNode({ id, data, selected }: NodeProps<Conver
                     <div className="interactive-verification-check">
                       <strong>视觉自查 · {data.verificationSummary.visualCheck.status === 'completed' ? '已检查' : data.verificationSummary.visualCheck.status === 'inconclusive' ? '无法确认' : '未执行'}</strong>
                       <span>{data.verificationSummary.visualCheck.summary}</span>
-                      {data.verificationSummary.visualCheck.imageEvidence && <small>附真实页面截图证据</small>}
+                      {data.verificationSummary.visualCheck.imageEvidence && <small>{
+                        data.verificationSummary.visualCheck.evidenceTrust === 'self-reported'
+                          ? '附页面自报 DOM 重绘截图，仅作 Agent 观察线索，不是可信视觉证据'
+                          : data.verificationSummary.visualCheck.evidenceTrust === 'host-verified'
+                            ? '附可信通道采集的操作后截图'
+                            : '历史截图记录，采集来源无法重新校验'
+                      }</small>}
                     </div>
                     <ScopedCheckView title="语义自查" check={{
                       status: data.verificationSummary.semanticCheck.status,
@@ -321,7 +388,7 @@ export default function InteractiveNode({ id, data, selected }: NodeProps<Conver
                     }} />
                     {data.verificationSummary.controlDiff && (
                       <div className="interactive-verification-check">
-                        <strong>程序差分 · {data.verificationSummary.controlDiff.changed.length}/{data.verificationSummary.controlDiff.compared} 个控件有响应</strong>
+                        <strong>{data.verificationSummary.observationTrust === 'self-reported' ? '页面自报差分' : '程序差分'} · {data.verificationSummary.controlDiff.changed.length}/{data.verificationSummary.controlDiff.compared} 个控件有响应</strong>
                         {data.verificationSummary.controlDiff.readings.length > 0 && (
                           <ul>{data.verificationSummary.controlDiff.readings.map(reading => <li key={reading.id}>{reading.id}：{reading.before} → {reading.after}</li>)}</ul>
                         )}
@@ -337,6 +404,7 @@ export default function InteractiveNode({ id, data, selected }: NodeProps<Conver
                   </div>
                 </details>
               )}
+              </>}
             </aside>
           </div>
         </NodeCard>

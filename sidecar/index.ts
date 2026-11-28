@@ -1,4 +1,4 @@
-import { runInteractiveAgent } from './interactive-agent.ts';
+import { cancelInteractiveRun, resumeInteractiveRun, startInteractiveRun } from './interactive-run.ts';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type {
@@ -34,6 +34,8 @@ import { discoverModels } from './model-discovery.ts';
 import { detectModelInputs } from './model-capabilities.ts';
 import { deepseekModels } from './model-stream.ts';
 import { closeDurable, durableChat, reconcileRuns } from './durable-run.ts';
+import { acceptEmbeddedPreviewResult, clearEmbeddedPreviewRequests } from './embedded-preview.ts';
+import { hasValidApiToken, isAllowedLocalHost, isAllowedLocalOrigin, isApplicationJson } from './local-api-security.ts';
 
 type SearchAccessInput = Required<SaveSearchAccessInput>;
 
@@ -69,6 +71,9 @@ const EMPTY_USAGE: Usage = {
 
 await loadProviders();
 const port = Number(process.env.SIDECAR_PORT ?? 8787);
+const apiToken = process.env.RESPROUT_API_TOKEN ?? '';
+if (!apiToken) throw new Error('缺少 RESPROUT_API_TOKEN；请通过 Resprout CLI 或 npm run dev 启动');
+const allowedOrigins = new Set((process.env.RESPROUT_ALLOWED_ORIGINS ?? '').split(',').map(value => value.trim()).filter(Boolean));
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -238,6 +243,7 @@ function readChatOptions(value: unknown): ChatRequestOptions {
     durable: Boolean(value.durable),
   };
   if (typeof value.purpose === 'string') options.purpose = value.purpose;
+  if (typeof value.runId === 'string') options.runId = value.runId;
   if (typeof value.sessionId === 'string') options.sessionId = value.sessionId;
   if (typeof value.requestId === 'string') options.requestId = value.requestId;
   if (typeof value.parentRequestId === 'string') options.parentRequestId = value.parentRequestId;
@@ -364,8 +370,16 @@ async function handleChat(request: IncomingMessage, response: ServerResponse): P
     return;
   }
   if (options.purpose === 'interactive') {
+    if (!options.runId) {
+      writeJson(response, 400, { error: '交互生成缺少 runId' });
+      return;
+    }
     try {
-      const text = await runInteractiveAgent({
+      if (!options.sessionId || !options.requestId) throw new Error('交互生成缺少会话或节点标识');
+      const text = await startInteractiveRun({
+        runId: options.runId,
+        sessionId: options.sessionId,
+        nodeId: options.requestId,
         provider: selected.provider, modelId, signal: controller.signal,
         vision: modelInputs.includes('image'),
         prompt: messages.map(message => `${message.role}: ${typeof message.content === 'string' ? message.content : (message.content as MessageBlock[]).filter((block): block is TextContent => block.type === 'text').map(block => block.text).join('\n')}`).join('\n\n'),
@@ -404,6 +418,32 @@ async function handleChat(request: IncomingMessage, response: ServerResponse): P
   response.end();
 }
 
+async function handleInteractiveResume(request: IncomingMessage, response: ServerResponse): Promise<void> {
+  const input = await readJson(request);
+  const runId = isRecord(input) && typeof input.runId === 'string' ? input.runId : '';
+  if (!runId) {
+    writeJson(response, 400, { error: '交互恢复缺少 runId' });
+    return;
+  }
+  const controller = new AbortController();
+  response.on('close', () => { if (!response.writableEnded) controller.abort(); });
+  response.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache',
+    connection: 'keep-alive',
+    'x-accel-buffering': 'no',
+  });
+  response.flushHeaders();
+  try {
+    const text = await resumeInteractiveRun({ runId, signal: controller.signal, onEvent: event => writeEvent(response, event) });
+    writeEvent(response, { type: 'text_delta', delta: text });
+    writeEvent(response, { type: 'done', stopReason: 'stop', usage: null });
+  } catch (error) {
+    writeEvent(response, { type: 'error', error: errorMessage(error) });
+  }
+  response.end();
+}
+
 async function handleModelDiscovery(request: IncomingMessage, response: ServerResponse): Promise<void> {
   const input = await readJson(request);
   const access = resolveProviderAccess(readProviderAccessInput(input));
@@ -429,6 +469,22 @@ async function handleModelDiscovery(request: IncomingMessage, response: ServerRe
 
 const server = createServer(async (request, response) => {
   try {
+    if (!isAllowedLocalHost(request.headers.host, port)) {
+      writeJson(response, 403, { error: 'Host 不受信任' });
+      return;
+    }
+    if (!hasValidApiToken(request.headers.authorization, apiToken)) {
+      writeJson(response, 401, { error: '本地 API 认证失败' });
+      return;
+    }
+    if (!isAllowedLocalOrigin(request.headers.origin, allowedOrigins)) {
+      writeJson(response, 403, { error: 'Origin 不受信任' });
+      return;
+    }
+    if (request.method === 'POST' && !isApplicationJson(request.headers['content-type'])) {
+      writeJson(response, 415, { error: '请求必须使用 application/json' });
+      return;
+    }
     const url = new URL(request.url ?? '/', 'http://127.0.0.1');
     if (request.method === 'GET' && url.pathname === '/api/search-config') {
       writeJson(response, 200, searchConfigState());
@@ -443,6 +499,19 @@ const server = createServer(async (request, response) => {
         const baseUrl = rawBaseUrl.trim().replace(/\/+$/, '') || 'https://api.deepseek.com';
         await deepseekSearch({ apiKey, baseUrl }, { query: 'DeepSeek', count: 1 }, []);
         writeJson(response, 200, await saveSearchAccess({ apiKey, baseUrl }));
+      }
+    } else if (request.method === 'POST' && url.pathname === '/api/interactive-preview/result') {
+      const acceptance = acceptEmbeddedPreviewResult(await readJson(request));
+      writeJson(response, acceptance.status === 'rejected' ? 409 : 200, acceptance);
+    } else if (request.method === 'POST' && url.pathname === '/api/interactive-runs/resume') {
+      await handleInteractiveResume(request, response);
+    } else if (request.method === 'POST' && url.pathname === '/api/interactive-runs/cancel') {
+      const input = await readJson(request);
+      const runId = isRecord(input) && typeof input.runId === 'string' ? input.runId : '';
+      if (!runId) writeJson(response, 400, { error: '交互取消缺少 runId' });
+      else {
+        await cancelInteractiveRun(runId);
+        writeJson(response, 200, { cancelled: true });
       }
     } else if (request.method === 'POST' && url.pathname === '/api/chat') {
       await handleChat(request, response);
@@ -486,7 +555,9 @@ server.listen(port, '127.0.0.1', () => {
   console.log(`Resprout sidecar listening on http://127.0.0.1:${port}`);
 });
 async function shutdown(): Promise<void> {
+  clearEmbeddedPreviewRequests();
   await closeDurable();
+  server.closeAllConnections();
   server.close(() => process.exit(0));
 }
 process.on('SIGTERM', () => void shutdown());

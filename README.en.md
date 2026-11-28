@@ -40,9 +40,9 @@ Resprout uses your configured model provider and API key. No Resprout account or
 
 ## Install and use
 
-You need **Node.js 22.19 or newer**.
+You need **Node.js 22.19 or newer**, which includes npm and npx. If you do not have them, download and install Node.js from <https://nodejs.org/>, then open a new terminal and run `node -v` and `npm -v` to verify the installation.
 
-Run directly without installing:
+Run Resprout without installing it manually:
 
 ```bash
 npx --yes resprout

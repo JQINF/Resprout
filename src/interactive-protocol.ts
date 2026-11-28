@@ -27,6 +27,9 @@ export const INTERACTIVE_MESSAGE_TYPES = {
   displayError: 'resprout:display-error',
   /** 宿主通知展示页 iframe 调整逻辑 viewport（保持既有展示行为）。 */
   resize: 'resprout:resize',
+  embeddedPreviewRequest: 'resprout:embedded-preview-request',
+  embeddedPreviewResult: 'resprout:embedded-preview-result',
+  embeddedPreviewError: 'resprout:embedded-preview-error',
 } as const;
 
 export type InteractiveMessageType = (typeof INTERACTIVE_MESSAGE_TYPES)[keyof typeof INTERACTIVE_MESSAGE_TYPES];
@@ -186,7 +189,7 @@ export function serializeInteractiveProtocol(): string {
   });
 }
 
-export type InteractiveRuntimeMode = 'display' | 'inspect' | 'probe' | 'case' | 'responsive' | 'readiness';
+export type InteractiveRuntimeMode = 'display' | 'embedded' | 'inspect' | 'probe' | 'case' | 'responsive' | 'readiness';
 
 export interface InteractiveRuntimeLimits {
   /** 等待页面就绪（DOM 稳定/目标出现）的上限。 */
@@ -219,6 +222,8 @@ export interface InteractiveRuntimeConfig extends InteractiveIdentity {
   probeIndex: number | null;
   case: unknown;
   limits: InteractiveRuntimeLimits;
+  revision?: number;
+  contentHash?: string;
 }
 
 export interface InteractiveRuntimeConfigInput extends Partial<InteractiveIdentity> {
@@ -226,6 +231,8 @@ export interface InteractiveRuntimeConfigInput extends Partial<InteractiveIdenti
   probeIndex?: number | null;
   case?: unknown;
   limits?: Partial<InteractiveRuntimeLimits>;
+  revision?: number;
+  contentHash?: string;
 }
 
 export function createInteractiveRuntimeConfig(input: InteractiveRuntimeConfigInput): InteractiveRuntimeConfig {
@@ -237,6 +244,8 @@ export function createInteractiveRuntimeConfig(input: InteractiveRuntimeConfigIn
     probeIndex: typeof input.probeIndex === 'number' && Number.isInteger(input.probeIndex) ? input.probeIndex : null,
     case: input.case ?? null,
     limits: { ...DEFAULT_RUNTIME_LIMITS, ...input.limits },
+    ...(input.revision !== undefined ? { revision: input.revision } : {}),
+    ...(input.contentHash !== undefined ? { contentHash: input.contentHash } : {}),
   };
 }
 

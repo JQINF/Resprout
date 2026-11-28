@@ -12,6 +12,7 @@
  */
 
 import runtimeSource from './interactive-runtime-script.ts?raw';
+import htmlToImageSource from 'html-to-image/dist/html-to-image.js?raw';
 import designCss from './interactive-design.css?raw';
 import { extractInteractiveContract, MAX_CONTRACT_CASES } from './interactive-contract.ts';
 import type { InteractiveContract, InteractiveContractCase } from './interactive-contract.ts';
@@ -68,10 +69,12 @@ const CACHE_LIMIT = 24;
 
 export interface BuildInteractiveDocumentOptions {
   testConfig?: InteractiveRuntimeConfig | null;
+  embeddedScreenshot?: boolean;
 }
 
 export function buildInteractiveDocument(content: string, options: BuildInteractiveDocumentOptions = {}): string {
-  return buildDocument(content, runtimeSource, designCss, options.testConfig);
+  const runtime = options.embeddedScreenshot ? `${htmlToImageSource}\n${runtimeSource}` : runtimeSource;
+  return buildDocument(content, runtime, designCss, options.testConfig);
 }
 
 type FrameSettle = {

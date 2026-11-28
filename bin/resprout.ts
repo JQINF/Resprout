@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 
 import { spawn, type ChildProcess } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isAllowedLocalHost } from '../sidecar/local-api-security.ts';
 
 interface CliOptions {
   port: number;
@@ -163,7 +165,7 @@ async function fileAt(pathname: string): Promise<string | null> {
   }
 }
 
-async function serveStatic(request: IncomingMessage, response: ServerResponse): Promise<void> {
+async function serveStatic(request: IncomingMessage, response: ServerResponse, apiToken: string): Promise<void> {
   const method = request.method;
   if (method !== 'GET' && method !== 'HEAD') {
     response.writeHead(405, { allow: 'GET, HEAD' });
@@ -184,6 +186,15 @@ async function serveStatic(request: IncomingMessage, response: ServerResponse): 
   });
   if (method === 'HEAD') {
     response.end();
+    return;
+  }
+  if (filePath === join(distRoot, 'index.html')) {
+    const source = await readFile(filePath, 'utf8');
+    const meta = `<meta name="resprout-api-token" content="${apiToken}">`;
+    const html = /<head(?:\s[^>]*)?>/i.test(source)
+      ? source.replace(/<head(?:\s[^>]*)?>/i, match => `${match}${meta}`)
+      : `${meta}${source}`;
+    response.end(html);
     return;
   }
   const stream = createReadStream(filePath);
@@ -224,9 +235,9 @@ function listen(server: http.Server, port: number): Promise<void> {
   });
 }
 
-function checkSidecar(port: number): Promise<boolean> {
+function checkSidecar(port: number, apiToken: string): Promise<boolean> {
   return new Promise(resolveCheck => {
-    const request = http.get({ hostname: defaultHost, port, path: '/api/providers', timeout: 500 }, response => {
+    const request = http.get({ hostname: defaultHost, port, path: '/api/providers', timeout: 500, headers: { authorization: `Bearer ${apiToken}` } }, response => {
       response.resume();
       resolveCheck(response.statusCode === 200);
     });
@@ -238,9 +249,9 @@ function checkSidecar(port: number): Promise<boolean> {
   });
 }
 
-async function waitForSidecar(port: number): Promise<boolean> {
+async function waitForSidecar(port: number, apiToken: string): Promise<boolean> {
   for (let attempt = 0; attempt < 100; attempt += 1) {
-    if (await checkSidecar(port)) return true;
+    if (await checkSidecar(port, apiToken)) return true;
     await new Promise(resolveWait => setTimeout(resolveWait, 100));
   }
   return false;
@@ -283,9 +294,15 @@ async function main(): Promise<void> {
   }
 
   const configDir = resolve(process.env.RESPROUT_CONFIG_DIR ?? join(homedir(), '.resprout'));
+  const apiToken = randomBytes(32).toString('base64url');
+  const allowedOrigins = [`http://127.0.0.1:${options.port}`, `http://localhost:${options.port}`].join(',');
   const server = http.createServer((request, response) => {
+    if (!isAllowedLocalHost(request.headers.host, options.port)) {
+      sendText(response, 403, 'Untrusted Host.');
+      return;
+    }
     if ((request.url ?? '').startsWith('/api')) proxyApi(request, response, options.sidecarPort);
-    else serveStatic(request, response).catch(error => {
+    else serveStatic(request, response, apiToken).catch(error => {
       if (!response.headersSent) sendText(response, 500, 'Unable to serve the application.');
       else response.destroy();
       console.error(`resprout: ${errorMessage(error)}`);
@@ -317,7 +334,13 @@ async function main(): Promise<void> {
 
   const child = spawn(process.execPath, [sidecarPath], {
     cwd: dirname(sidecarPath),
-    env: { ...process.env, SIDECAR_PORT: String(options.sidecarPort), RESPROUT_CONFIG_DIR: configDir },
+    env: {
+      ...process.env,
+      SIDECAR_PORT: String(options.sidecarPort),
+      RESPROUT_CONFIG_DIR: configDir,
+      RESPROUT_API_TOKEN: apiToken,
+      RESPROUT_ALLOWED_ORIGINS: allowedOrigins,
+    },
     stdio: 'inherit',
   });
   sidecar = child;
@@ -331,7 +354,7 @@ async function main(): Promise<void> {
       shutdown(code || 1);
     }
   });
-  if (!await waitForSidecar(options.sidecarPort)) {
+  if (!await waitForSidecar(options.sidecarPort, apiToken)) {
     console.error('resprout: sidecar did not become ready within 10 seconds.');
     shutdown(1);
     return;
