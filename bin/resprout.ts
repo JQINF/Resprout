@@ -9,11 +9,13 @@ import { homedir } from 'node:os';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isAllowedLocalHost } from '../sidecar/local-api-security.ts';
+import { findAvailableUpdate } from './update-check.ts';
 
 interface CliOptions {
   port: number;
   sidecarPort: number;
   open: boolean;
+  autoUpdate: boolean;
   help: boolean;
   version: boolean;
 }
@@ -80,6 +82,7 @@ function parseArgs(args: readonly string[]): CliOptions {
     port: parsePort(process.env.RESPROUT_PORT ?? 4173, 'RESPROUT_PORT'),
     sidecarPort: parsePort(process.env.SIDECAR_PORT ?? 8787, 'SIDECAR_PORT'),
     open: true,
+    autoUpdate: true,
     help: false,
     version: false,
   };
@@ -88,6 +91,7 @@ function parseArgs(args: readonly string[]): CliOptions {
     if (argument === '--help' || argument === '-h') options.help = true;
     else if (argument === '--version' || argument === '-v') options.version = true;
     else if (argument === '--no-open') options.open = false;
+    else if (argument === '--no-update') options.autoUpdate = false;
     else if (argument === '--port' || argument === '--sidecar-port') {
       const value = args[index + 1];
       if (!value) throw new Error(`${argument} requires a value.`);
@@ -135,6 +139,7 @@ Options:
   --port <port>          Frontend port (default: 4173)
   --sidecar-port <port>  Local model-service port (default: 8787)
   --no-open              Do not open the browser automatically
+  --no-update            Disable startup update check
   -v, --version          Print the package version
   -h, --help             Show this help
 
@@ -142,7 +147,9 @@ Environment:
   RESPROUT_PORT          Default frontend port
   SIDECAR_PORT           Default sidecar port
   RESPROUT_CONFIG_DIR    Provider configuration directory
-                         (default: ~/.resprout)`);
+                         (default: ~/.resprout)
+  RESPROUT_NO_AUTO_UPDATE
+                         Set to 1 to disable startup update check`);
 }
 
 function sendText(response: ServerResponse, status: number, text: string): void {
@@ -165,7 +172,12 @@ async function fileAt(pathname: string): Promise<string | null> {
   }
 }
 
-async function serveStatic(request: IncomingMessage, response: ServerResponse, apiToken: string): Promise<void> {
+async function serveStatic(
+  request: IncomingMessage,
+  response: ServerResponse,
+  apiToken: string,
+  versions: { current: string; latest: string | null },
+): Promise<void> {
   const method = request.method;
   if (method !== 'GET' && method !== 'HEAD') {
     response.writeHead(405, { allow: 'GET, HEAD' });
@@ -190,7 +202,10 @@ async function serveStatic(request: IncomingMessage, response: ServerResponse, a
   }
   if (filePath === join(distRoot, 'index.html')) {
     const source = await readFile(filePath, 'utf8');
-    const meta = `<meta name="resprout-api-token" content="${apiToken}">`;
+    const updateMeta = versions.latest
+      ? `<meta name="resprout-current-version" content="${versions.current}"><meta name="resprout-update-version" content="${versions.latest}">`
+      : '';
+    const meta = `<meta name="resprout-api-token" content="${apiToken}">${updateMeta}`;
     const html = /<head(?:\s[^>]*)?>/i.test(source)
       ? source.replace(/<head(?:\s[^>]*)?>/i, match => `${match}${meta}`)
       : `${meta}${source}`;
@@ -285,6 +300,14 @@ async function main(): Promise<void> {
     process.exitCode = 1;
     return;
   }
+  let latestVersion: string | null = null;
+  if (isCompiledEntry && options.autoUpdate && process.env.RESPROUT_NO_AUTO_UPDATE !== '1') {
+    latestVersion = await findAvailableUpdate(packageJson.version);
+    if (latestVersion) {
+      console.log(`resprout: ${latestVersion} is available (current ${packageJson.version}).`);
+      console.log('resprout: run "npm install -g resprout@latest" to update.');
+    }
+  }
   try {
     await stat(join(distRoot, 'index.html'));
   } catch {
@@ -302,7 +325,7 @@ async function main(): Promise<void> {
       return;
     }
     if ((request.url ?? '').startsWith('/api')) proxyApi(request, response, options.sidecarPort);
-    else serveStatic(request, response, apiToken).catch(error => {
+    else serveStatic(request, response, apiToken, { current: packageJson.version, latest: latestVersion }).catch(error => {
       if (!response.headersSent) sendText(response, 500, 'Unable to serve the application.');
       else response.destroy();
       console.error(`resprout: ${errorMessage(error)}`);

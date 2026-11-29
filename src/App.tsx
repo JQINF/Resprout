@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type {
   CSSProperties,
   DragEvent as ReactDragEvent,
@@ -38,6 +38,7 @@ import NodeCard from './NodeCard.tsx';
 import ImageNode from './ImageNode.tsx';
 import Select from './Select.tsx';
 import PinnedPanel from './PinnedPanel.tsx';
+import UpdateNotice from './UpdateNotice.tsx';
 import { NodePinButton } from './NodePin.tsx';
 import { formatNodeTime, styleDimension } from './node-utils.ts';
 import { tidyLayout } from './tidy-layout.ts';
@@ -60,9 +61,8 @@ import {
 } from './session.ts';
 import { hasSessionRecord, readSessionRecord, saveSessionSnapshot } from './session-library.ts';
 import { exportSessionBackup, importSessionBackup } from './session-backup.ts';
-import { buildBranchTrees, plainPreview } from './branch-manager.ts';
-import type { BranchMainlineItem, BranchSideItem, BranchTree } from './branch-manager.ts';
-import { readPdfFile } from './pdf-store.ts';
+import { buildOutlineForest } from './branch-manager.ts';
+import OutlinePanel from './OutlinePanel.tsx';
 import { buildQuoteSelection, quotePopupAboveScreenTop, quotePopupScreenStyle, QuoteHighlight, QuotePopup, useQuoteHighlights } from './quote.tsx';
 import type { QuoteSelection } from './quote.tsx';
 import { CHAIN_COLORS, chainColorIndex } from './chain-colors.ts';
@@ -1470,195 +1470,6 @@ function DockIcon({ name }: { name: DockIconName }) {
   );
 }
 
-function nodeMenuMeta(
-  node: { data: NodeData },
-  contentPreview?: string,
-  contentDetail?: string | null,
-): { kind: string; preview: string; detail: string | null | undefined } {
-  const interactive = node.data.role === 'interactive';
-  const reference = node.data.role === 'reference';
-  const kind = node.data.role === 'assistant'
-    ? '回答'
-    : interactive ? '交互'
-      : reference ? (node.data.assetKind === 'image' ? '图片' : 'PDF')
-        : node.data.nodeType === 'root' ? '根问题'
-          : node.data.nodeType === 'interactive' ? '交互要求'
-            : node.data.nodeType === 'multi' ? (multiModelGenerationKind(node.data) === 'interactive' ? '多模型交互' : '多模型回答')
-              : node.data.nodeType === 'question' ? '追问' : '问题';
-  const detail = contentDetail || (interactive ? node.data.explanation : reference ? '' : node.data.content);
-  const preview = contentPreview || (interactive
-    ? node.data.title || '交互解释'
-    : reference ? node.data.fileName || 'PDF 文档'
-      : plainPreview(detail ?? '').slice(0, 240));
-  return { kind, preview: preview || '空白节点', detail };
-}
-
-function BranchNodeDetail({ id, content, imageAssetId }: { id: string; content?: string | null; imageAssetId?: string | null }) {
-  const [imageUrl, setImageUrl] = useState('');
-  const [imageUnavailable, setImageUnavailable] = useState(false);
-  useEffect(() => {
-    if (!imageAssetId) return;
-    let active = true;
-    let url: string | undefined;
-    readPdfFile(imageAssetId).then(record => {
-      if (!active) return;
-      if (!record) {
-        setImageUnavailable(true);
-        return;
-      }
-      url = URL.createObjectURL(record.blob);
-      setImageUrl(url);
-    }).catch(() => {
-      if (active) setImageUnavailable(true);
-    });
-    return () => {
-      active = false;
-      if (url) URL.revokeObjectURL(url);
-    };
-  }, [imageAssetId]);
-
-  return (
-    <div id={id} className="branch-node-detail">
-      {imageUrl && <img src={imageUrl} alt="追问的图片选区" />}
-      {imageUnavailable && <p>当前浏览器中找不到选区图片。</p>}
-      {content && <MarkdownContent content={content} />}
-    </div>
-  );
-}
-
-type BranchItem = BranchMainlineItem | BranchSideItem;
-
-function isBranchLeaf(item: BranchItem): item is BranchSideItem {
-  return 'parentId' in item;
-}
-
-type BranchNodeRowProps = {
-  item: BranchItem;
-  side?: boolean;
-  expanded: boolean;
-  onExpand: (id: string) => void;
-  onJump: (id: string) => void;
-  onChooseMainline?: (parentId: string, childId: string) => void;
-};
-
-function BranchNodeRow({ item, side = false, expanded, onExpand, onJump, onChooseMainline }: BranchNodeRowProps) {
-  const detailId = useId();
-  const { node } = item;
-  const meta = nodeMenuMeta(node, item.preview, item.detail);
-  const isAnswer = node.data.role === 'assistant' || node.data.role === 'interactive';
-  const imageAssetId = node.data.imageAssetId;
-  const canExpand = Boolean(imageAssetId || meta.detail?.trim());
-  const leaf = isBranchLeaf(item) ? item : null;
-
-  return (
-    <div className={side ? 'branch-side-item' : 'branch-node-row'}>
-      <button type="button" className={side ? 'branch-side-node' : 'branch-node-button'} onClick={() => onJump(node.id)}>
-        {side ? (
-          <>
-            <span>{meta.kind}</span>
-            <small>{leaf ? leaf.nodeCount : 0} 个节点</small>
-            <strong title={meta.preview}>{meta.preview}</strong>
-          </>
-        ) : (
-          <>
-            <span className={`node-menu-avatar ${isAnswer ? 'bot' : 'user'}`} aria-hidden="true"><DockIcon name={isAnswer ? 'bot' : 'user'} /></span>
-            <span className="branch-node-copy"><span>{meta.kind}</span><strong title={meta.preview}>{meta.preview}</strong></span>
-          </>
-        )}
-      </button>
-      {(canExpand || side) && (
-        <div className="branch-row-actions">
-          {canExpand && (
-            <button type="button" className="branch-read" aria-expanded={expanded} aria-controls={expanded ? detailId : undefined} onClick={() => onExpand(node.id)}>
-              {expanded ? '收起' : '展开'}
-            </button>
-          )}
-          {side && leaf && onChooseMainline && (
-            <button type="button" className="branch-set-main" onClick={() => onChooseMainline(leaf.parentId, leaf.id)}>设为主线</button>
-          )}
-        </div>
-      )}
-      {canExpand && expanded && <BranchNodeDetail key={imageAssetId} id={detailId} content={meta.detail} imageAssetId={imageAssetId} />}
-    </div>
-  );
-}
-
-type BranchManagerProps = {
-  trees: BranchTree[];
-  hasOverrides: boolean;
-  onJump: (id: string) => void;
-  onChooseMainline: (parentId: string, childId: string) => void;
-  onReset: () => void;
-  onClose: () => void;
-};
-
-function BranchManager({ trees, hasOverrides, onJump, onChooseMainline, onReset, onClose }: BranchManagerProps) {
-  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
-  const [expandedId, setExpandedId] = useState<string | null>(null);
-  const branchCount = trees.reduce((total, tree) => total + tree.mainline.reduce((count, item) => count + item.branches.length, 0), 0);
-
-  function toggleDetail(id: string) {
-    setExpandedId(current => current === id ? null : id);
-  }
-
-  function toggleBranches(id: string) {
-    setCollapsed(current => {
-      const next = new Set(current);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  }
-
-  return (
-    <div className="branch-manager" role="dialog" aria-label="主线与侧枝管理">
-      <div className="branch-manager-header">
-        <div><strong>主线与侧枝</strong><span>{branchCount} 条侧枝</span></div>
-        <button type="button" aria-label="关闭主线与侧枝管理" onClick={onClose}>×</button>
-      </div>
-      <div className="branch-manager-body">
-        {trees.length ? trees.map((tree, treeIndex) => (
-          <section className="branch-tree" key={tree.id}>
-            {trees.length > 1 && <div className="branch-tree-label">探索线 {treeIndex + 1}</div>}
-            <div className="branch-mainline-heading"><span>主线</span><span>{tree.mainline.length} 个节点</span></div>
-            <ol className="branch-mainline">
-              {tree.mainline.map(item => {
-                const isCollapsed = collapsed.has(item.node.id);
-                return (
-                  <li key={item.node.id}>
-                    <BranchNodeRow item={item} expanded={expandedId === item.node.id} onExpand={toggleDetail} onJump={onJump} />
-                    {item.branches.length > 0 && (
-                      <div className="branch-side-group">
-                        <button
-                          type="button"
-                          className="branch-side-toggle"
-                          aria-expanded={!isCollapsed}
-                          onClick={() => toggleBranches(item.node.id)}
-                        >{isCollapsed ? '展开' : '收起'}侧枝<span>{item.branches.length}</span></button>
-                        {!isCollapsed && (
-                          <div className="branch-side-list">
-                            {item.branches.map(branch => (
-                              <BranchNodeRow key={branch.id} item={branch} side expanded={expandedId === branch.id} onExpand={toggleDetail} onJump={onJump} onChooseMainline={onChooseMainline} />
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </li>
-                );
-              })}
-            </ol>
-          </section>
-        )) : <div className="node-menu-empty">还没有节点</div>}
-      </div>
-      <div className="branch-manager-footer">
-        <span>点击节点定位到画布</span>
-        {hasOverrides && <button type="button" onClick={onReset}>恢复默认主线</button>}
-      </div>
-    </div>
-  );
-}
-
 type SurfaceProps = {
   as?: ElementType;
   className?: string;
@@ -1675,18 +1486,15 @@ function Surface({ as: Tag = 'div', className, style, children, ...props }: Surf
 }
 
 type BackupMenu = { left: number; bottom: number; arrowLeft: number };
-type NodeMenu = BackupMenu & { width: number };
 
 function Workspace({ onHome }: { onHome: () => void }) {
+  const canvasRef = useRef<HTMLElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const backupButton = useRef<HTMLButtonElement>(null);
-  const countButton = useRef<HTMLButtonElement>(null);
   const [message, setMessage] = useState('画布已就绪');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const openSettings = useCallback(() => setSettingsOpen(true), []);
   const [backupMenu, setBackupMenu] = useState<BackupMenu | null>(null);
-  const [nodeMenu, setNodeMenu] = useState<NodeMenu | null>(null);
-  const [mainlineChoices, setMainlineChoices] = useState<Record<string, string>>({});
   const session = useStore(state => state.session);
   const nodes = useStore(state => state.nodes);
   const edges = useStore(state => state.edges);
@@ -1702,9 +1510,8 @@ function Workspace({ onHome }: { onHome: () => void }) {
   const [searchKeySaving, setSearchKeySaving] = useState(false);
   const [searchKeyError, setSearchKeyError] = useState('');
   const { screenToFlowPosition, fitView } = useReactFlow();
-  const branchTrees = useMemo(() => nodeMenu ? buildBranchTrees(nodes, edges, mainlineChoices) : [], [nodeMenu, nodes, edges, mainlineChoices]);
+  const outlineForest = useMemo(() => buildOutlineForest(nodes, edges), [nodes, edges]);
 
-  useEffect(() => setMainlineChoices({}), [session.id]);
 
   useEffect(() => {
     loadProviders().catch((error: unknown) => setMessage(`模型配置加载失败：${errorMessage(error)}`));
@@ -1802,26 +1609,6 @@ function Workspace({ onHome }: { onHome: () => void }) {
     };
   }, [backupMenu]);
 
-  useEffect(() => {
-    if (!nodeMenu) return;
-    const onPointerDown = (event: MouseEvent) => {
-      if (closestElement(event.target, '.branch-manager') || closestElement(event.target, '.dock-count')) return;
-      setNodeMenu(null);
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setNodeMenu(null);
-    };
-    const onResize = () => setNodeMenu(null);
-    document.addEventListener('mousedown', onPointerDown, true);
-    document.addEventListener('keydown', onKeyDown);
-    window.addEventListener('resize', onResize);
-    return () => {
-      document.removeEventListener('mousedown', onPointerDown, true);
-      document.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('resize', onResize);
-    };
-  }, [nodeMenu]);
-
   function toggleBackupMenu() {
     if (backupMenu) {
       setBackupMenu(null);
@@ -1860,26 +1647,7 @@ function Workspace({ onHome }: { onHome: () => void }) {
     }));
   }
 
-  function toggleNodeMenu() {
-    if (nodeMenu) {
-      setNodeMenu(null);
-      return;
-    }
-    const rect = countButton.current?.getBoundingClientRect();
-    if (!rect) return;
-    const width = Math.min(380, window.innerWidth - 24);
-    const center = rect.left + rect.width / 2;
-    const left = Math.min(Math.max(12, center - width / 2), window.innerWidth - width - 12);
-    setNodeMenu({
-      left,
-      bottom: window.innerHeight - rect.top + 10,
-      arrowLeft: Math.min(Math.max(14, center - left), width - 14),
-      width,
-    });
-  }
-
   function jumpToNode(id: string) {
-    setNodeMenu(null);
     const node = nodes.find(item => item.id === id);
     const answer = node?.data.nodeType === 'question'
       ? edges.find(edge => edge.source === id && nodes.find(item => item.id === edge.target)?.data.role === 'assistant')
@@ -1987,7 +1755,7 @@ function Workspace({ onHome }: { onHome: () => void }) {
 
   return (
     <div className="app-shell">
-      <main className="canvas-wrap">
+      <main className="canvas-wrap" ref={canvasRef}>
         <Canvas key={session.id} onMessage={setMessage} onOpenSettings={openSettings} />
         {nodes.length === 0 && (
           <div className="empty-state">
@@ -1999,26 +1767,20 @@ function Workspace({ onHome }: { onHome: () => void }) {
       <Surface as="nav" className="dock" aria-label="画布工具栏">
         <button type="button" className="primary" onClick={addNode} aria-label="新建问题" title="新建问题"><DockIcon name="plus" /><span className="dock-label">新建</span></button>
         <button type="button" onClick={fitCanvas} aria-label="显示全部" title="显示全部"><DockIcon name="fit" /><span className="dock-label">全览</span></button>
+        <OutlinePanel
+          forest={outlineForest}
+          nodeCount={nodes.length}
+          statusMessage={message}
+          resetKey={session.id}
+          canvasRef={canvasRef}
+          onJump={jumpToNode}
+        />
         <button
           type="button"
           onClick={arrangeLayout}
           aria-label={nodes.some(node => node.selected) ? '整理选中节点' : '整理布局'}
           title={nodes.some(node => node.selected) ? '整理选中节点' : '整理布局'}
         ><DockIcon name="layout" /><span className="dock-label">整理</span></button>
-        <button
-          ref={countButton}
-          type="button"
-          className={`dock-count${nodeMenu ? ' is-open' : ''}`}
-          onClick={toggleNodeMenu}
-          aria-haspopup="dialog"
-          aria-expanded={Boolean(nodeMenu)}
-          aria-label={`主线与侧枝管理，共 ${nodes.length} 个节点`}
-          title={`主线与侧枝 · ${message}`}
-        >
-          <DockIcon name="nodes" />
-          <span className="dock-label">大纲</span>
-          <span className="dock-count-badge">{nodes.length > 99 ? '99+' : nodes.length}</span>
-        </button>
         <button
           type="button"
           className={webSearchEnabled ? 'is-active' : ''}
@@ -2048,20 +1810,6 @@ function Workspace({ onHome }: { onHome: () => void }) {
           if (file) void open(file);
         }} />
       </Surface>
-      {nodeMenu && createPortal(
-        <div className="popover" style={{ left: nodeMenu.left, bottom: nodeMenu.bottom, width: nodeMenu.width }}>
-          <BranchManager
-            trees={branchTrees}
-            hasOverrides={Object.keys(mainlineChoices).length > 0}
-            onJump={jumpToNode}
-            onChooseMainline={(parentId, childId) => setMainlineChoices(current => ({ ...current, [parentId]: childId }))}
-            onReset={() => setMainlineChoices({})}
-            onClose={() => setNodeMenu(null)}
-          />
-          <span className="popover-arrow" style={{ left: nodeMenu.arrowLeft }} aria-hidden="true" />
-        </div>,
-        document.body,
-      )}
       {backupMenu && createPortal(
         <div className="popover" style={{ left: backupMenu.left, bottom: backupMenu.bottom, width: 176 }}>
           <div className="backup-menu" role="menu" aria-label="会话备份与恢复">
@@ -2123,6 +1871,10 @@ export default function App() {
     setPage('workspace');
   }
 
-  if (page === 'home') return <SessionHome onNew={newSession} onOpen={openSession} />;
-  return <ReactFlowProvider><Workspace onHome={() => setPage('home')} /></ReactFlowProvider>;
+  return <>
+    <UpdateNotice />
+    {page === 'home'
+      ? <SessionHome onNew={newSession} onOpen={openSession} />
+      : <ReactFlowProvider><Workspace onHome={() => setPage('home')} /></ReactFlowProvider>}
+  </>;
 }

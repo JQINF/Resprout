@@ -22,49 +22,33 @@ function answerPreview(content: string): string {
   const text = content.replace(/^`{3}[^\n]*\n[\s\S]*?^`{3}[^\n]*/gm, '').trim();
   const headings = text.matchAll(/^[ \t]*(?:#{1,6}[ \t]+(.+?)[ \t]*#*|\*\*([^*\n]+)\*\*)[ \t]*$/gm);
   for (const heading of headings) {
-    const label = withoutGreeting(plainPreview(heading[1] ?? heading[2] ?? ''));
+    const source = withoutGreeting((heading[1] ?? heading[2] ?? '').trim());
+    const label = plainPreview(source);
     if (label && !/^(?:引言|简介|背景|概述|核心概念|核心内容|解释|答案|举个例子|总结|结论|一句话总结)[：:。]?$/u.test(label)) {
-      return label;
+      return source;
     }
   }
   for (const paragraph of text.split(/\n\s*\n/)) {
-    const preview = withoutGreeting(plainPreview(paragraph));
-    if (/[\p{L}\p{N}]/u.test(preview)) return preview;
+    const source = withoutGreeting(paragraph.trim());
+    if (/[\p{L}\p{N}]/u.test(plainPreview(source))) return source;
   }
   return '';
 }
 
-interface BranchContent {
-  preview?: string;
-  detail?: string;
-}
-
-export interface BranchSideItem {
+export interface OutlineNode {
   id: string;
-  parentId: string;
+  parentId: string | null;
   node: ConversationNode;
+  preview?: string;
+  children: OutlineNode[];
+  isMainline: boolean;
   nodeCount: number;
-  preview?: string;
-  detail?: string;
 }
 
-export interface BranchMainlineItem {
-  node: ConversationNode;
-  preview?: string;
-  detail?: string;
-  branches: BranchSideItem[];
-}
-
-export interface BranchTree {
-  id: string;
-  mainline: BranchMainlineItem[];
-}
-
-export function buildBranchTrees(
+export function buildOutlineForest(
   nodes: ConversationNode[],
   edges: ConversationEdge[],
-  mainlineChoices: Record<string, string> = {},
-): BranchTree[] {
+): OutlineNode[] {
   const nodeById = new Map<string, ConversationNode>(nodes.map(node => [node.id, node]));
   const indexById = new Map<string, number>(nodes.map((node, index) => [node.id, index]));
   const parentById = new Map<string, string>();
@@ -86,25 +70,23 @@ export function buildBranchTrees(
     return highlight?.pageNumber ?? (Number(edge.data?.quote?.match(/第\s*(\d+)\s*页/u)?.[1]) || null);
   }
 
-  function quickActionContent(nodeId: string): BranchContent {
+  function quickActionPreview(nodeId: string): string | undefined {
     const node = nodeById.get(nodeId);
     const edge = edgeByTarget.get(nodeId);
-    if (!node || edge?.data?.kind !== 'probe' || !isQuickActionPrompt(node.data.prompt)) return {};
+    if (!node || edge?.data?.kind !== 'probe' || !isQuickActionPrompt(node.data.prompt)) return;
 
     const source = nodeById.get(edge.source);
-    if (!source) return {};
+    if (!source) return;
     const highlight = source.data.highlights?.find(item => item.id === edge.data.highlightId);
     if ((source.type !== 'pdf' && source.data.assetKind !== 'pdf') || highlight?.kind === 'text') {
-      const detail = highlight?.quote ?? edge.data.quote ?? '';
-      return { preview: plainPreview(detail), detail };
+      return (highlight?.quote ?? edge.data.quote ?? '').trim();
     }
 
     for (const childId of childrenById.get(nodeId) ?? []) {
       const answer = nodeById.get(childId);
       if (!answer || edgeByTarget.get(childId)?.data?.kind !== 'derive' || answer.data.role !== 'assistant' || answer.data.pending || answer.data.error) continue;
-      const detail = answer.data.content ?? '';
-      const preview = answerPreview(detail);
-      if (preview) return { preview, detail };
+      const preview = answerPreview(answer.data.content ?? '');
+      if (preview) return preview;
     }
 
     const page = pageOf(edge, source);
@@ -117,10 +99,7 @@ export function buildBranchTrees(
       if (childId === nodeId) break;
     }
     const region = regions.get(edge.data.highlightId ?? edge.id);
-    return {
-      preview: page ? `第 ${page} 页 · 选区 ${region}` : `PDF 选区 ${region}`,
-      detail: edge.data.quote ?? '',
-    };
+    return page ? `第 ${page} 页 · 选区 ${region}` : `PDF 选区 ${region}`;
   }
 
   const subtreeSize = (rootId: string): number => {
@@ -146,40 +125,25 @@ export function buildBranchTrees(
   }
   for (const node of nodes) if (!reachable.has(node.id)) rootIds.push(node.id);
 
-  return rootIds.map(rootId => {
-    const mainline: BranchMainlineItem[] = [];
-    const visited = new Set<string>();
-    let currentId: string | null = rootId;
-    while (currentId !== null && nodeById.has(currentId) && !visited.has(currentId)) {
-      visited.add(currentId);
-      const parentId: string = currentId;
-      const node = nodeById.get(currentId);
-      if (!node) break;
-      const children: string[] = childrenById.get(currentId) ?? [];
-      const chosen: string | undefined = mainlineChoices[currentId];
-      const nextId: string | null = chosen && children.includes(chosen)
-        ? chosen
-        : children.find(childId => edgeByTarget.get(childId)?.data?.kind === 'derive') ?? null;
-      mainline.push({
-        node,
-        ...quickActionContent(parentId),
-        branches: children
-          .filter(childId => childId !== nextId)
-          .flatMap(childId => {
-            const branchNode = nodeById.get(childId);
-            return branchNode
-              ? [{
-                  id: childId,
-                  parentId,
-                  node: branchNode,
-                  ...quickActionContent(childId),
-                  nodeCount: subtreeSize(childId),
-                }]
-              : [];
-          }),
-      });
-      currentId = nextId;
-    }
-    return { id: rootId, mainline };
-  });
+  function buildNode(id: string, parentId: string | null, isMainline: boolean, ancestors: ReadonlySet<string>): OutlineNode {
+    const node = nodeById.get(id)!;
+    const children = childrenById.get(id) ?? [];
+    const mainChildId = children.find(childId => edgeByTarget.get(childId)?.data?.kind === 'derive');
+    const nextAncestors = new Set(ancestors);
+    nextAncestors.add(id);
+    return {
+      id,
+      parentId,
+      node,
+      preview: quickActionPreview(id),
+      isMainline,
+      nodeCount: subtreeSize(id),
+      children: children.flatMap(childId => {
+        if (nextAncestors.has(childId) || !nodeById.has(childId)) return [];
+        return [buildNode(childId, id, childId === mainChildId, nextAncestors)];
+      }),
+    };
+  }
+
+  return rootIds.flatMap(rootId => nodeById.has(rootId) ? [buildNode(rootId, null, true, new Set())] : []);
 }

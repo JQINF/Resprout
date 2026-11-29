@@ -7,6 +7,7 @@ import remarkMath from 'remark-math';
 import rehypeHighlight from 'rehype-highlight';
 import rehypeKatex from 'rehype-katex';
 import type { Paragraph, Root, Text as MdastText } from 'mdast';
+import type { Root as HtmlRoot, RootContent as HtmlContent } from 'hast';
 import type { InlineMath, Math as MathNode } from 'mdast-util-math';
 import type { Node as UnistNode } from 'unist';
 import type { Plugin } from 'unified';
@@ -223,10 +224,59 @@ const remarkUnicodeMath: Plugin<[], Root> = () => (tree: Root): void => {
   visit(tree);
 };
 
+const mathRemarkPlugins = [remarkGfm, remarkMath, remarkBareMath, remarkUnicodeMath];
+
+const rehypeLinePreview: Plugin<[], HtmlRoot> = () => tree => {
+  const preview: HtmlContent[] = [];
+  let remaining = 400;
+
+  function appendText(value: string): void {
+    const previous = preview.at(-1);
+    let text = value.replace(/\s+/g, ' ');
+    if (!previous || (previous.type === 'text' && previous.value.endsWith(' '))) text = text.trimStart();
+    if (!text) return;
+    preview.push({ type: 'text', value: text.slice(0, remaining) });
+    remaining -= text.length;
+  }
+
+  function visit(children: HtmlContent[]): void {
+    for (const child of children) {
+      if (remaining <= 0) break;
+      if (child.type === 'text') {
+        appendText(child.value);
+      } else if (child.type === 'element') {
+        const classes = child.properties.className;
+        if (Array.isArray(classes) && (classes.includes('math-inline') || classes.includes('math-display'))) {
+          // Keep the entire formula and render it inline, including formulas that occupy a block in the answer.
+          preview.push({ ...child, properties: { className: ['math-inline'] } });
+          remaining -= child.children.reduce((length, item) => length + (item.type === 'text' ? item.value.length : 0), 0);
+        } else if (child.tagName === 'img') {
+          appendText(String(child.properties.alt ?? ''));
+        } else if (child.tagName === 'br') {
+          appendText(' ');
+        } else {
+          visit(child.children);
+        }
+      }
+    }
+  }
+
+  visit(tree.children);
+  tree.children = preview;
+};
+
+export const MarkdownLine = memo(function MarkdownLine({ content }: { content: string }) {
+  return (
+    <ReactMarkdown remarkPlugins={mathRemarkPlugins} rehypePlugins={[rehypeLinePreview, rehypeKatex]}>
+      {normalizeMarkdown(content)}
+    </ReactMarkdown>
+  );
+});
+
 function MarkdownContent({ content, fitMath = false }: MarkdownContentProps) {
   return (
     <div className="markdown-body">
-      <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath, remarkBareMath, remarkUnicodeMath]} rehypePlugins={[rehypeHighlight, rehypeKatex]} components={fitMath ? fittedComponents : components}>
+      <ReactMarkdown remarkPlugins={mathRemarkPlugins} rehypePlugins={[rehypeHighlight, rehypeKatex]} components={fitMath ? fittedComponents : components}>
         {normalizeMarkdown(content)}
       </ReactMarkdown>
     </div>
