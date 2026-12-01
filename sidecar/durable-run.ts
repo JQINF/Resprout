@@ -34,6 +34,7 @@ import { resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import type { AssistantMessage, Message, Models, StopReason } from '@earendil-works/pi-ai';
 import { createProviderModels, deepseekModels, QUICK_ACTION_SYSTEM_PROMPT } from './model-stream.ts';
+import type { ProviderCredentialRef } from './model-stream.ts';
 import { SEARCH_SYSTEM_PROMPT, FETCH_SYSTEM_PROMPT, streamAnswer } from './agent-loop.ts';
 import type { AnswerUsage, ChatEvent, ChatEventListener } from './agent-loop.ts';
 import { providerState, resolveProvider, resolveSearchAccess } from './provider-store.ts';
@@ -83,6 +84,7 @@ interface AnswerResult {
 interface HarnessBundle {
   harness: HarnessInstance;
   storage: JsonlStorage;
+  credential: ProviderCredentialRef;
 }
 
 interface ListenerState {
@@ -354,20 +356,23 @@ function withOutputBudget(models: Models, maxTokens: number): Models {
 async function getHarness(provider: ProviderConfig): Promise<HarnessBundle> {
   let bundle = harnesses.get(provider.id);
   if (!bundle) {
+    const credential: ProviderCredentialRef = { value: provider.apiKey };
     bundle = (async (): Promise<HarnessBundle> => {
       const registry = createRegistry();
       registry.install({ name: 'resprout', tasks: [AnswerTask] });
       registry.install(SearchExtension);
       registry.install(FetchExtension);
-      const models = withOutputBudget(createProviderModels(provider, primaryModelId(provider)), 32768);
+      const models = withOutputBudget(createProviderModels(provider, primaryModelId(provider), credential), 32768);
       const storage = await openNodeJsonlStorage(resolve(durableRoot, encodeURIComponent(provider.id)), BACKGROUND_CONTEXT);
       const harness = await Harness.open(storage, { models, registry }, BACKGROUND_CONTEXT);
       harness.resume();
-      return { harness, storage };
+      return { harness, storage, credential };
     })();
     harnesses.set(provider.id, bundle);
   }
-  return bundle;
+  const current = await bundle;
+  current.credential.value = provider.apiKey;
+  return current;
 }
 
 async function rootFor(harness: HarnessInstance, provider: ProviderConfig) {

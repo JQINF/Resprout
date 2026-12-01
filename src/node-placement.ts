@@ -8,6 +8,7 @@
 import type { CSSProperties } from 'react';
 import type { XYPosition } from '@xyflow/react';
 import { DEFAULT_ANSWER_SIZE, DEFAULT_INTERACTIVE_SIZE, DEFAULT_MULTI_INTERACTIVE_SIZE, DEFAULT_MULTI_MODEL_SIZE, NODE_HORIZONTAL_GAP, NODE_VERTICAL_GAP } from './session.ts';
+import { conversationThreadId } from './conversation-thread.ts';
 
 const NODE_GAP = NODE_HORIZONTAL_GAP;
 /** 空位扫描上限：先右后下，最多 4 列 × 6 行；更大范围宁可以小错位重叠。 */
@@ -39,13 +40,30 @@ function numericDimension(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
 }
 
+export function placementNodeDimensions(
+  node: Pick<PlacementNode, 'measured' | 'style' | 'data'>,
+  fallback: { width: number; height: number },
+): { width: number; height: number } {
+  return {
+    width: node.measured?.width ?? numericDimension(node.style?.width, fallback.width),
+    height: node.measured?.height ?? numericDimension(node.style?.height, fallback.height),
+  };
+}
+
 export function placementNodeBounds(node: PlacementNode): PlacementBounds {
   const role = node.data?.role;
+  const fallback = role === 'interactive' ? DEFAULT_INTERACTIVE_SIZE
+    : role === 'assistant' ? DEFAULT_ANSWER_SIZE
+      : node.data?.nodeType === 'multi' ? {
+        width: DEFAULT_MULTI_MODEL_SIZE.width,
+        height: node.data.generationKind === 'interactive' ? DEFAULT_MULTI_INTERACTIVE_SIZE.height : DEFAULT_MULTI_MODEL_SIZE.height,
+      } : { width: 280, height: 120 };
+  const dimensions = placementNodeDimensions(node, fallback);
   return {
     x: node.position.x,
     y: node.position.y,
-    w: node.measured?.width ?? numericDimension(node.style?.width, role === 'interactive' ? DEFAULT_INTERACTIVE_SIZE.width : role === 'assistant' ? DEFAULT_ANSWER_SIZE.width : node.data?.nodeType === 'multi' ? DEFAULT_MULTI_MODEL_SIZE.width : 280),
-    h: node.measured?.height ?? numericDimension(node.style?.height, role === 'interactive' ? DEFAULT_INTERACTIVE_SIZE.height : role === 'assistant' ? DEFAULT_ANSWER_SIZE.height : node.data?.nodeType === 'multi' ? (node.data.generationKind === 'interactive' ? DEFAULT_MULTI_INTERACTIVE_SIZE.height : DEFAULT_MULTI_MODEL_SIZE.height) : 120),
+    w: dimensions.width,
+    h: dimensions.height,
   };
 }
 
@@ -203,4 +221,16 @@ export function makeRoomForChild(
   anchorY?: number,
 ): ChildPlacement {
   return makeRoomForPosition(childDesiredPosition(source, size, anchorY), size, nodes.filter(node => node.id !== source.id));
+}
+
+
+export function applyNodeRelocations<T extends IdentifiedPlacementNode>(
+  nodes: readonly T[],
+  relocations: ReadonlyMap<string, XYPosition>,
+): T[] {
+  if (!relocations.size) return nodes as T[];
+  return nodes.map(node => {
+    const position = relocations.get(node.id) ?? relocations.get(conversationThreadId(node.id));
+    return position ? { ...node, position: { ...position } } : node;
+  });
 }

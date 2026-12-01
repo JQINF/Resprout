@@ -1,10 +1,9 @@
-import { lazy, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   CSSProperties,
   DragEvent as ReactDragEvent,
   ElementType,
   HTMLAttributes,
-  MouseEvent as ReactMouseEvent,
   ReactNode,
 } from 'react';
 import {
@@ -20,67 +19,54 @@ import {
   ReactFlowProvider,
   SelectionMode,
   ViewportPortal,
-  useOnViewportChange,
+  useNodesInitialized,
   useReactFlow,
 } from '@xyflow/react';
-import type { EdgeTypes, NodeProps, NodeTypes, Viewport, XYPosition } from '@xyflow/react';
+import type { EdgeTypes, FitViewOptions, NodeProps, NodeTypes, XYPosition } from '@xyflow/react';
 import { createPortal } from 'react-dom';
-import { useShallow } from 'zustand/react/shallow';
-import MarkdownContent from './Markdown.tsx';
 import ProviderSettings from './Settings.tsx';
 import SessionHome from './Home.tsx';
 import MultiModelNode from './MultiModelNode.tsx';
 import ConversationThreadNode from './ConversationThreadNode.tsx';
 import { ModelSettingsContext } from './model-settings-context.ts';
-import NodeResizeCorners from './NodeResizeCorners.tsx';
 import SelectionFrame from './SelectionFrame.tsx';
-import NodeCard from './NodeCard.tsx';
+import NodeCard, { NodeDragFrame } from './NodeCard.tsx';
 import ImageNode from './ImageNode.tsx';
-import Select from './Select.tsx';
 import PinnedPanel from './PinnedPanel.tsx';
 import UpdateNotice from './UpdateNotice.tsx';
-import { NodePinButton } from './NodePin.tsx';
-import { formatNodeTime, styleDimension } from './node-utils.ts';
-import { tidyLayout } from './tidy-layout.ts';
-import { useNodeResizeState } from './use-node-resize-state.ts';
-import { useFocusOnVisible } from './use-focus-on-visible.ts';
-import { useNodeScrollPosition } from './use-node-scroll-position.ts';
+
+import { canvasNodeSize, chooseLayoutFocus, isPinnedLayoutNode, normalizedCanvasNodes, pinnedExitViewport, prepareCanvasLayout, restorePinnedCanvas, tidyCanvasLayout, viewportForFocus } from './canvas-layout.ts';
+import { awaitViewportOperation, enqueueViewportTransition, nextAnimationFrame, readCanvasViewport, saveCanvasViewport, settleViewportOperations, waitForViewportIdle } from './viewport-transitions.ts';
+import { closestElement } from './dom-utils.ts';
+import { ConversationNode } from './ConversationNode.tsx';
+import { DockIcon } from './DockIcon.tsx';
+import { usePinnedDock } from './use-pinned-dock.ts';
+import { useNodeReveal } from './use-node-reveal.ts';
 import { useFlowGraph, visibleLayoutGraph } from './use-flow-graph.ts';
-import { buildConversationThreads, conversationThreadId } from './conversation-thread.ts';
+import { buildConversationThreads } from './conversation-thread.ts';
+import { KNOWLEDGE_BUNDLE_HEIGHT, knowledgeBundleId, projectKnowledgeBundle } from './knowledge-bundle.ts';
 import {
   canCreateFollowupFrom,
   createSession,
-  DEFAULT_ANSWER_SIZE,
-  DEFAULT_INTERACTIVE_SIZE,
-  DEFAULT_MULTI_INTERACTIVE_SIZE,
-  DEFAULT_MULTI_MODEL_SIZE,
-  NODE_VERTICAL_GAP,
   exportSessionSnapshot,
   importSession,
-  multiModelGenerationKind,
 } from './session.ts';
 import { hasSessionRecord, readSessionRecord, saveSessionSnapshot } from './session-library.ts';
 import { exportSessionBackup, importSessionBackup } from './session-backup.ts';
 import { buildOutlineForest } from './branch-manager.ts';
 import OutlinePanel from './OutlinePanel.tsx';
-import { buildQuoteSelection, quotePopupAboveScreenTop, quotePopupScreenStyle, QuoteHighlight, QuotePopup, useQuoteHighlights } from './quote.tsx';
-import type { QuoteSelection } from './quote.tsx';
 import { CHAIN_COLORS, chainColorIndex } from './chain-colors.ts';
 import type { ChainColor } from './chain-colors.ts';
-import { cacheCurrentSession, cachedSession, consumeManualNodeCreation, useStore } from './store.ts';
+import { cacheCurrentSession, cachedSession, setCanvasSnapshotNormalizer, useStore } from './store.ts';
 import type {
   Anchor,
+  ConversationEdge,
   ConversationEdgeData,
   ConversationNode as ConversationFlowNode,
-  ConversationNodeData,
-  GenerationRunKind,
 } from './session.ts';
 
-type NodeData = ConversationNodeData;
 type EdgeData = ConversationEdgeData;
-type SizedNode = Pick<ConversationFlowNode, 'data' | 'measured' | 'style'>;
 
-type ScrollState = { top: number; height: number; visible: boolean };
 type MarqueeBox = { x1: number; y1: number; x2: number; y2: number };
 type MarqueeState = {
   start: Anchor;
@@ -105,584 +91,6 @@ type CreateNodeMenu = {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function closestElement(target: EventTarget | null, selector: string): Element | null {
-  return target instanceof Element ? target.closest(selector) : null;
-}
-
-function clearTimer(timer: { current: ReturnType<typeof setTimeout> | null }): void {
-  if (timer.current !== null) clearTimeout(timer.current);
-  timer.current = null;
-}
-
-async function copyText(text: string): Promise<boolean> {
-  try {
-    await Promise.race([
-      navigator.clipboard.writeText(text),
-      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('clipboard timeout')), 800)),
-    ]);
-    return true;
-  } catch {
-    try {
-      const helper = document.createElement('textarea');
-      helper.value = text;
-      helper.style.position = 'fixed';
-      helper.style.opacity = '0';
-      document.body.appendChild(helper);
-      helper.select();
-      const copied = document.execCommand('copy');
-      helper.remove();
-      return copied;
-    } catch {
-      return false;
-    }
-  }
-}
-
-type ConversationNodeProps = {
-  id: string;
-  data: NodeData;
-  selected?: boolean;
-  checkpoint?: boolean;
-};
-
-function QuoteViewportTracker({ onChange }: { onChange: () => void }) {
-  useOnViewportChange({ onChange });
-  return null;
-}
-
-function ConversationNode({ id, data, selected, checkpoint = false }: ConversationNodeProps) {
-  const openModelSettings = useContext(ModelSettingsContext);
-  const updateNodeContent = useStore(state => state.updateNodeContent);
-  const sendMessage = useStore(state => state.sendMessage);
-  const askFromSelection = useStore(state => state.askFromSelection);
-  const generateInteractiveFromRequest = useStore(state => state.generateInteractiveFromRequest);
-  const generateInteractiveFromSelection = useStore(state => state.generateInteractiveFromSelection);
-  const addMultiModelFromSelection = useStore(state => state.addMultiModelFromSelection);
-  const setNodeModel = useStore(state => state.setNodeModel);
-  const providers = useStore(state => state.providers);
-  const activeProvider = useStore(state => state.activeProvider);
-  const nodePosition = useStore(state => state.nodes.find(node => node.id === id)?.position);
-  const parentEdge = useStore(state => state.edges.find(edge => edge.target === id));
-  const grandProbe = useStore(state => parentEdge
-    ? state.edges.find(edge => edge.target === parentEdge.source && edge.data?.kind === 'probe')
-    : null);
-  const edges = useStore(useShallow(state => state.edges.filter(edge => edge.data?.kind === 'probe')));
-  const { getViewport, setCenter, screenToFlowPosition } = useReactFlow();
-  const contentRef = useRef<HTMLDivElement>(null);
-  const questionInputRef = useRef<HTMLTextAreaElement>(null);
-  const [nodeRootEl, setNodeRootEl] = useState<Element | null>(null);
-  const [quoteButton, setQuoteButton] = useState<QuoteSelection | null>(null);
-  const [scrollState, setScrollState] = useState<ScrollState>({ top: 0, height: 0, visible: false });
-  const isAssistant = data.role === 'assistant';
-  const selectedModel = data.model ?? activeProvider;
-  const selectedModelValue = selectedModel ? `${selectedModel.providerId}::${selectedModel.modelId}` : '';
-  const selectedModelId = selectedModel?.modelId;
-  const selectedModelAvailable = selectedModelId !== undefined
-    && providers.some(provider => provider.id === selectedModel?.providerId && provider.modelIds.includes(selectedModelId));
-  const answerModelLabel = data.model?.modelId ?? '';
-  const kindLabel = isAssistant
-    ? `回答${answerModelLabel ? ` · ${answerModelLabel}` : ''}`
-    : data.nodeType === 'root' ? '根问题' : data.nodeType === 'interactive' ? '交互' : data.nodeType === 'question' ? '追问' : '问题';
-  const incomingProbe = parentEdge?.data.kind === 'probe' ? parentEdge : null;
-  const chain = isAssistant
-    ? (grandProbe ? CHAIN_COLORS[chainColorIndex(edges, grandProbe)] ?? null : null)
-    : (incomingProbe ? CHAIN_COLORS[chainColorIndex(edges, incomingProbe)] ?? null : null);
-  const thinking = data.pending && !data.content && parentEdge?.data.streaming && Boolean(parentEdge.data.thinking.trim());
-  const thinkingPreview = thinking && parentEdge ? parentEdge.data.thinking.slice(-800) : '';
-  const previewChain = CHAIN_COLORS[
-    edges.filter(edge => edge.source === id && edge.data?.kind === 'probe').length % CHAIN_COLORS.length
-  ] ?? null;
-  const highlightChainOf = (highlightId: string) => {
-    const edge = edges.find(item => item.data?.highlightId === highlightId);
-    return edge ? CHAIN_COLORS[chainColorIndex(edges, edge)] ?? null : null;
-  };
-
-  useEffect(() => {
-    setNodeRootEl(contentRef.current?.closest('.react-flow__node') ?? null);
-  }, []);
-
-  const [, setViewportTick] = useState(0);
-  const onQuoteViewportChange = useCallback(() => setViewportTick(tick => tick + 1), []);
-
-  function quotePopupStyle(): CSSProperties {
-    if (!nodeRootEl || !quoteButton) return {};
-    return quotePopupScreenStyle(nodeRootEl, quoteButton, getViewport);
-  }
-
-  function updateScrollState() {
-    const el = contentRef.current;
-    if (!el) return;
-    const max = el.scrollHeight - el.clientHeight;
-    const visible = max > 1;
-    const height = visible ? Math.max(24, (el.clientHeight / el.scrollHeight) * el.clientHeight) : 0;
-    const top = visible ? (el.scrollTop / max) * (el.clientHeight - height) : 0;
-    setScrollState(current => current.visible === visible
-      && Math.abs(current.top - top) < 0.5
-      && Math.abs(current.height - height) < 0.5
-      ? current
-      : { top, height, visible });
-  }
-
-  function onScrollbarMouseDown(event: ReactMouseEvent<HTMLDivElement>) {
-    const el = contentRef.current;
-    if (!el) return;
-    event.preventDefault();
-    event.stopPropagation();
-    const move = (moveEvent: MouseEvent) => {
-      const rect = el.getBoundingClientRect();
-      const thumbH = Math.max(24, (el.clientHeight / el.scrollHeight) * el.clientHeight);
-      const ratio = (moveEvent.clientY - rect.top - thumbH / 2) / (el.clientHeight - thumbH);
-      el.scrollTop = Math.max(0, Math.min(1, ratio)) * (el.scrollHeight - el.clientHeight);
-    };
-    const up = () => {
-      document.removeEventListener('mousemove', move);
-      document.removeEventListener('mouseup', up);
-    };
-    document.addEventListener('mousemove', move);
-    document.addEventListener('mouseup', up);
-    move(event.nativeEvent);
-  }
-  const [editing, setEditing] = useState(!data.content || Boolean(data.autoFocus));
-  const [copied, setCopied] = useState(false);
-  const [copyFailed, setCopyFailed] = useState(false);
-  const isEdgeQuestion = data.nodeType === 'question';
-  const [questionDraft, setQuestionDraft] = useState(() => isEdgeQuestion && !checkpoint && (!data.content || Boolean(data.autoFocus)));
-  const [questionExpanded, setQuestionExpanded] = useState(false);
-  const [questionClosing, setQuestionClosing] = useState(false);
-  const [modelMenuOpen, setModelMenuOpen] = useState(false);
-  const questionHoveredRef = useRef(false);
-  const questionHoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const questionCloseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const questionCollapsed = checkpoint && isEdgeQuestion && !questionDraft && !questionExpanded && Boolean(data.content);
-  const { resizing, onResizeStart, onResizeEnd } = useNodeResizeState();
-  const pinned = useStore(state => state.pinnedNodeId === id);
-  const pinNode = useStore(state => state.pinNode);
-  const highlightBoxes = useQuoteHighlights({
-    nodeId: id,
-    contentRef,
-    highlights: data.highlights,
-    content: data.content,
-    pending: data.pending,
-    enabled: !pinned,
-  });
-
-  useFocusOnVisible(questionInputRef, editing);
-  useNodeScrollPosition(id, contentRef, isAssistant && !pinned);
-
-  useEffect(() => () => {
-    clearTimer(questionHoverTimer);
-    clearTimer(questionCloseTimer);
-  }, []);
-
-  function scheduleQuestionExpansion(event: ReactMouseEvent<HTMLDivElement>) {
-    questionHoveredRef.current = true;
-    if (!isEdgeQuestion || questionDraft) return;
-    clearTimer(questionCloseTimer);
-    setQuestionClosing(false);
-    if (questionExpanded) return;
-    clearTimer(questionHoverTimer);
-    if (event.buttons) return;
-    questionHoverTimer.current = setTimeout(() => setQuestionExpanded(true), 240);
-  }
-
-  function collapseQuestion() {
-    questionHoveredRef.current = false;
-    clearTimer(questionHoverTimer);
-    if (!checkpoint || modelMenuOpen || !isEdgeQuestion || questionDraft || !questionExpanded) return;
-    clearTimer(questionCloseTimer);
-    setQuestionClosing(true);
-    questionCloseTimer.current = setTimeout(() => {
-      setQuestionExpanded(false);
-      setQuestionClosing(false);
-    }, 150);
-  }
-
-  useEffect(() => {
-    if (!modelMenuOpen && checkpoint && !questionHoveredRef.current) collapseQuestion();
-  }, [modelMenuOpen, checkpoint]);
-
-  async function copyContent() {
-    if (!data.content) return;
-    const ok = await copyText(data.content);
-    if (ok) {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 3000);
-    } else {
-      setCopyFailed(true);
-      setTimeout(() => setCopyFailed(false), 3000);
-    }
-  }
-
-  useEffect(() => {
-    if (!quoteButton) return;
-    const onDocPointerDown = (event: PointerEvent) => {
-      if (!closestElement(event.target, '.quote-popup')) finishQuote();
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') finishQuote();
-    };
-    document.addEventListener('pointerdown', onDocPointerDown, true);
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('pointerdown', onDocPointerDown, true);
-      document.removeEventListener('keydown', onKeyDown);
-    };
-  }, [quoteButton]);
-
-  useEffect(() => {
-    const contentEl = contentRef.current;
-    if (!contentEl) return;
-    const update = () => window.requestAnimationFrame(updateScrollState);
-    contentEl.addEventListener('scroll', update, { passive: true });
-    const observer = new ResizeObserver(updateScrollState);
-    observer.observe(contentEl);
-    return () => {
-      contentEl.removeEventListener('scroll', update);
-      observer.disconnect();
-    };
-  }, []);
-
-  useLayoutEffect(() => {
-    updateScrollState();
-  }, [data.content, highlightBoxes]);
-
-  function handleContentMouseUp(event: ReactMouseEvent<HTMLDivElement>) {
-    if (closestElement(event.target, '.quote-popup')) return;
-    const contentEl = contentRef.current;
-    if (!contentEl) {
-      setQuoteButton(null);
-      return;
-    }
-    setQuoteButton(buildQuoteSelection({
-      eventTarget: event.target,
-      contentEl,
-      nodePosition: nodePosition ?? null,
-      getViewport,
-      screenToFlowPosition,
-    }));
-  }
-
-  function finishQuote() {
-    window.getSelection()?.removeAllRanges();
-    setQuoteButton(null);
-  }
-
-  function revealNode(nodeId: string) {
-    requestAnimationFrame(() => {
-      const node = useStore.getState().nodes.find(item => item.id === nodeId);
-      if (!node) return;
-      const size = canvasNodeSize(node);
-      const width = node.measured?.width ?? size.width;
-      const height = node.measured?.height ?? size.height;
-      const { x: viewX, y: viewY, zoom } = getViewport();
-      const left = -viewX / zoom;
-      const top = -viewY / zoom;
-      const margin = 8;
-      const visible = node.position.x >= left + margin
-        && node.position.y >= top + margin
-        && node.position.x + width <= left + window.innerWidth / zoom - margin
-        && node.position.y + height <= top + window.innerHeight / zoom - margin;
-      if (visible) return;
-      void setCenter(node.position.x + width / 2, node.position.y + height / 2, { zoom, duration: 260 });
-    });
-  }
-
-  function submitQuestion(question: string, prompt?: string | null) {
-    if (!quoteButton) return;
-    const questionId = askFromSelection({
-      sourceId: id,
-      quote: quoteButton.sourceText,
-      highlightQuote: quoteButton.text,
-      textStart: quoteButton.textStart,
-      anchor: quoteButton.anchor,
-      question,
-      prompt: prompt ?? null,
-    });
-    finishQuote();
-    revealNode(questionId);
-  }
-
-  async function copySelection() {
-    if (!quoteButton) return;
-    await copyText(quoteButton.sourceText);
-  }
-
-  function generateSelectionInteractive() {
-    if (!quoteButton) return;
-    void generateInteractiveFromSelection({
-      sourceId: id,
-      quote: quoteButton.sourceText,
-      highlightQuote: quoteButton.text,
-      textStart: quoteButton.textStart,
-      anchor: quoteButton.anchor,
-    });
-    finishQuote();
-  }
-
-  function generateSelectionMulti(kind: GenerationRunKind) {
-    if (!quoteButton) return;
-    const multiId = addMultiModelFromSelection({
-      sourceId: id,
-      quote: quoteButton.sourceText,
-      highlightQuote: quoteButton.text,
-      textStart: quoteButton.textStart,
-      anchor: quoteButton.anchor,
-    }, kind);
-    finishQuote();
-    revealNode(multiId);
-  }
-
-  function branchQuestion() {
-    const parent = incomingProbe ?? parentEdge;
-    if (!parent) return;
-    const state = useStore.getState();
-    const current = state.nodes.find(node => node.id === id);
-    const source = state.nodes.find(node => node.id === parent.source);
-    if (!current || !source) return;
-    const currentSize = canvasNodeSize(current);
-    const belowTopLeft = { x: current.position.x, y: current.position.y + currentSize.height + NODE_VERTICAL_GAP };
-    if (incomingProbe) {
-      const highlight = source.data.highlights?.find(item => item.id === incomingProbe.data.highlightId);
-      const questionId = askFromSelection({
-        sourceId: incomingProbe.source,
-        quote: incomingProbe.data?.quote ?? '',
-        highlightQuote: highlight?.quote ?? incomingProbe.data?.quote ?? '',
-        textStart: highlight?.textStart ?? null,
-        anchor: highlight?.anchor ?? incomingProbe.data?.anchor ?? null,
-        question: '',
-        reuseHighlightId: highlight?.id ?? null,
-        preferredPosition: belowTopLeft,
-      });
-      revealNode(questionId);
-      return;
-    }
-    const questionId: unknown = useStore.getState().addNode({
-      x: belowTopLeft.x + currentSize.width / 2,
-      y: belowTopLeft.y + 60,
-    }, source.id);
-    if (typeof questionId === 'string') revealNode(questionId);
-  }
-
-  if (pinned) {
-    return (
-      <div className={`conversation-node ${isAssistant ? 'assistant' : 'question'} is-docked`} aria-hidden="true">
-        {!checkpoint && <Handle type="target" position={Position.Left} />}
-        {!checkpoint && <Handle type="source" position={Position.Right} id="right" className="docked-output" />}
-        {isAssistant && !checkpoint && (
-          <Handle
-            type="source"
-            position={Position.Left}
-            id="left"
-            style={{ top: '75%', opacity: 0 }}
-          />
-        )}
-      </div>
-    );
-  }
-
-  return (
-    <>
-      {quoteButton && <QuoteViewportTracker onChange={onQuoteViewportChange} />}
-      <div
-        className={`conversation-node ${isAssistant ? 'assistant' : 'question'} ${selected ? 'selected' : ''} ${resizing ? 'is-resizing' : ''} ${isEdgeQuestion ? 'edge-question' : ''} ${questionCollapsed ? 'is-collapsed' : 'is-expanded'} ${questionClosing ? 'is-closing' : ''}`}
-        onMouseEnter={scheduleQuestionExpansion}
-        onMouseMove={scheduleQuestionExpansion}
-        onMouseLeave={collapseQuestion}
-      >
-        {!checkpoint && <Handle type="target" position={Position.Left} />}
-        {questionCollapsed && (
-          <button
-            type="button"
-            className={`question-collapsed-mark${checkpoint ? ' nodrag' : ''}`}
-            style={{ '--question-dot-color': chain?.stroke ?? '#86a18b' } as CSSProperties}
-            aria-label="展开追问"
-            title={data.content}
-            onClick={() => {
-              clearTimer(questionHoverTimer);
-              setQuestionExpanded(true);
-            }}
-          />
-        )}
-        {isAssistant ? (
-          <div className="node-kind">{kindLabel}</div>
-        ) : (
-          <div className="node-head">
-            <div className="node-kind">{kindLabel}</div>
-            <span className="node-model-picker nodrag nowheel nopan">
-              <Select
-                variant="compact"
-                ariaLabel="选择回答模型"
-                placeholder="未配置模型"
-                value={selectedModelValue}
-                disabled={data.pending || !providers.length}
-                onOpenChange={setModelMenuOpen}
-                options={[
-                  ...(selectedModel && !selectedModelAvailable ? [{ value: selectedModelValue, label: `${selectedModel.modelId}（不可用）` }] : []),
-                  ...providers.flatMap(provider => provider.modelIds.map(modelId => ({
-                    value: `${provider.id}::${modelId}`,
-                    label: modelId,
-                  }))),
-                ]}
-                onChange={value => {
-                  const separator = value.indexOf('::');
-                  if (separator < 0) return;
-                  setNodeModel(id, {
-                    providerId: value.slice(0, separator),
-                    modelId: value.slice(separator + 2),
-                  });
-                }}
-              />
-            </span>
-          </div>
-        )}
-        {isAssistant && <NodeResizeCorners id={id} onResizeStart={onResizeStart} onResizeEnd={onResizeEnd} />}
-        <NodeCard
-          className={isAssistant ? 'assistant' : 'question'}
-          style={chain ? { background: chain.fill, borderColor: chain.border } : undefined}
-          frameAction={isAssistant ? <NodePinButton pinned={false} title="固定到左侧" onToggle={() => pinNode(id)} /> : undefined}
-        >
-          {isAssistant ? (
-          <div className="answer-wrap">
-            <div ref={contentRef} className="answer-content nodrag nowheel" onMouseUp={handleContentMouseUp}>
-              {data.content ? <MarkdownContent content={data.content} fitMath /> : data.pending ? (
-                <div className="thinking-placeholder" role="status" aria-live="polite">
-                  <span className="thinking-status">{thinking ? '正在思考…' : '正在生成回答…'}</span>
-                  {thinkingPreview && <div className="thinking-preview">{thinkingPreview}</div>}
-                </div>
-              ) : ''}
-            {(data.highlights ?? []).map(highlight => {
-              const highlightChain = highlightChainOf(highlight.id);
-              return (
-                <QuoteHighlight
-                  key={highlight.id}
-                  boxes={highlightBoxes[highlight.id]}
-                  soft={highlightChain?.soft}
-                />
-              );
-            })}
-            {quoteButton && (
-              <QuoteHighlight
-                boxes={quoteButton.boxes}
-                soft={previewChain?.soft}
-              />
-            )}
-            {quoteButton && nodeRootEl && createPortal(
-              <QuotePopup
-                key={`${quoteButton.textStart}:${quoteButton.text.length}`}
-                style={quotePopupStyle()}
-                aboveTop={quotePopupAboveScreenTop(nodeRootEl, quoteButton, getViewport)}
-                sourceText={quoteButton.sourceText}
-                onSubmit={submitQuestion}
-                onGenerateInteractive={generateSelectionInteractive}
-                onGenerateMulti={generateSelectionMulti}
-                onCopy={copySelection}
-              />,
-              document.body,
-            )}
-            </div>
-            {scrollState.visible && (
-              <div className="fake-scrollbar nodrag" onMouseDown={onScrollbarMouseDown}>
-                <div className="fake-thumb" style={{ top: scrollState.top, height: scrollState.height }} />
-              </div>
-            )}
-          </div>
-        ) : (
-          <>
-            {editing || !data.content ? (
-              <textarea
-                ref={questionInputRef}
-                className="nodrag nowheel"
-                aria-label="节点内容"
-                value={data.content}
-                readOnly={data.pending}
-                placeholder={data.nodeType === 'interactive' ? '输入互动要求' : '输入问题'}
-                onChange={event => updateNodeContent(id, event.target.value)}
-                onBlur={() => setEditing(false)}
-                onKeyDown={event => {
-                  if (data.pending || event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return;
-                  event.preventDefault();
-                  if (data.content.trim() && !selectedModel) {
-                    openModelSettings();
-                    return;
-                  }
-                  setEditing(false);
-                  if (isEdgeQuestion) setQuestionDraft(false);
-                  if (data.nodeType === 'interactive') void generateInteractiveFromRequest(id);
-                  else void sendMessage(id);
-                }}
-                rows={1}
-              />
-            ) : (
-              <div
-                className={`question-content nodrag nowheel ${isEdgeQuestion && !questionDraft ? 'is-readonly' : ''}`}
-                role="textbox"
-                aria-label="节点内容"
-                aria-readonly="true"
-                tabIndex={0}
-                title={isEdgeQuestion && !questionDraft ? '通过分叉新建追问' : '点击编辑'}
-                onClick={() => { if (!data.pending && (!isEdgeQuestion || questionDraft)) setEditing(true); }}
-                onKeyDown={event => {
-                  if (data.pending || (isEdgeQuestion && !questionDraft) || (event.key !== 'Enter' && event.key !== ' ')) return;
-                  event.preventDefault();
-                  setEditing(true);
-                }}
-              >
-                <MarkdownContent content={data.content} />
-              </div>
-            )}
-            <div className="enter-hint">
-              <span className="enter-hint-ghost" aria-hidden="true">{data.nodeType === 'interactive' ? 'Enter 生成交互 · Shift+Enter 换行' : 'Enter 发送 · Shift+Enter 换行'}</span>
-              <span className="enter-hint-text">{data.pending ? (data.nodeType === 'interactive' ? '正在生成交互…' : '正在等待回答…') : editing || !data.content ? (data.nodeType === 'interactive' ? 'Enter 生成交互 · Shift+Enter 换行' : 'Enter 发送 · Shift+Enter 换行') : isEdgeQuestion && !questionDraft ? '通过分叉新建追问' : '点击编辑'}</span>
-            </div>
-          </>
-        )}
-        {data.error && <div className="node-error">{data.error}</div>}
-        </NodeCard>
-        <div className="node-footer">
-          <span className="node-time">{formatNodeTime(data.createdAt)}</span>
-           {isEdgeQuestion && !questionDraft && (
-            <button
-              type="button"
-              className="node-copy nodrag"
-              title={incomingProbe ? '基于同一选区新建追问' : '基于同一来源新建追问'}
-              onClick={branchQuestion}
-            >分叉</button>
-          )}
-          {data.content?.trim() && (
-            <button
-              type="button"
-              className="node-copy nodrag"
-              onPointerDownCapture={event => {
-                if (event.button !== 0) return;
-                event.preventDefault();
-                event.stopPropagation();
-                void copyContent();
-              }}
-              onMouseDown={event => {
-                if (event.button !== 0) return;
-                event.preventDefault();
-                event.stopPropagation();
-                void copyContent();
-              }}
-              onClick={() => void copyContent()}
-            >{copied ? '已复制' : copyFailed ? '复制失败' : '复制'}</button>
-          )}
-        </div>
-        {!checkpoint && <Handle type="source" position={Position.Right} id="right" />}
-        {isAssistant && !checkpoint && (
-          <Handle
-            type="source"
-            position={Position.Left}
-            id="left"
-            style={{ top: '75%', opacity: 0 }}
-            title="拖到空白处新建追问"
-          />
-        )}
-      </div>
-    </>
-  );
 }
 
 const ARROW_LENGTH = 13;
@@ -764,7 +172,7 @@ function ThinkingEdge({ id, source, sourceX, sourceY, targetX, targetY, sourcePo
     ? { stroke: chain.stroke, ...(isProbe ? { strokeDasharray: '7 5' } : {}) }
     : isProbe
       ? { stroke: '#9db8a4', strokeDasharray: '7 5' }
-      : undefined;
+      : data?.knowledgeLink ? { stroke: '#70967b', strokeWidth: 2 } : undefined;
   const liveAnchor = highlightNode?.data.highlights?.find(highlight => highlight.id === data?.highlightId)?.anchor;
   const anchor = liveAnchor ?? data?.anchor ?? null;
   const startX = anchor && sourceNode ? sourceNode.position.x + anchor.x : sourceX;
@@ -786,7 +194,7 @@ function ThinkingEdge({ id, source, sourceX, sourceY, targetX, targetY, sourcePo
     <>
       <BaseEdge id={id} path={path} className="canvas-edge-hit-path" />
       <ViewportPortal>
-        <svg className={`canvas-edge-overlay${selected ? ' selected' : ''}`} style={{ zIndex: data?.renderLayer }} aria-hidden="true">
+        <svg className={`canvas-edge-overlay${selected ? ' selected' : ''}${data?.knowledgeLink ? ' knowledge-link-edge' : ''}`} style={{ zIndex: data?.renderLayer }} aria-hidden="true">
           <BaseEdge path={path} style={pathStyle} interactionWidth={0} />
           {arrow && <path d={arrow} className="edge-arrow" style={chain ? { fill: chain.stroke } : undefined} />}
         </svg>
@@ -825,74 +233,88 @@ function InteractiveNodeLoader(props: NodeProps<ConversationFlowNode>) {
   return <Suspense fallback={<NodeLoading label="正在加载交互解释…" />}><InteractiveNode {...props} /></Suspense>;
 }
 
-const nodeTypes: NodeTypes = { conversation: ConversationNode, interactive: InteractiveNodeLoader, pdf: PDFNodeLoader, image: ImageNode, multi: MultiModelNode, thread: ConversationThreadNode };
+function KnowledgeBundleNode({ data, draggable, positionAbsoluteX, positionAbsoluteY, width, height }: NodeProps<ConversationFlowNode>) {
+  const toggle = useStore(state => state.toggleKnowledgeBundle);
+  const { fitView } = useReactFlow();
+  if (!data.knowledgeBundle) return null;
+  const { collapsed, count } = data.knowledgeBundle;
+  function toggleAndFit() {
+    const sessionId = useStore.getState().session.id;
+    toggle();
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      const { session, knowledgeFocusId } = useStore.getState();
+      if (session.id === sessionId && session.knowledgeBundleCollapsed === !collapsed && !knowledgeFocusId) {
+        void enqueueViewportTransition(sessionId, () => awaitViewportOperation(sessionId,
+          fitView({ padding: 0.15, duration: 260, maxZoom: 1 })));
+      }
+    }));
+  }
+  return (
+    <div className={`knowledge-bundle${collapsed ? ' is-collapsed' : ''}`}>
+      {!collapsed && <NodeDragFrame />}
+      {!collapsed && (
+        <ViewportPortal>
+          <div className="knowledge-bundle-frame" aria-hidden="true" style={{ left: positionAbsoluteX, top: positionAbsoluteY, width, height }} />
+        </ViewportPortal>
+      )}
+      <button
+        type="button"
+        className={`knowledge-bundle-toggle nopan${draggable ? ' is-draggable' : ''}`}
+        aria-expanded={!collapsed}
+        aria-label={collapsed ? '展开原问答节点组' : '收起原问答节点组'}
+        onClick={toggleAndFit}
+      >
+        <DockIcon name="nodes" />
+        <span><strong>原问答</strong><small>{count} 个节点</small></span>
+        <span className="knowledge-bundle-action">{collapsed ? '展开' : '收起'}</span>
+      </button>
+      <Handle id="right" type="source" position={Position.Right} isConnectable={false} style={{ top: KNOWLEDGE_BUNDLE_HEIGHT / 2 }} />
+    </div>
+  );
+}
+
+const nodeTypes: NodeTypes = { conversation: ConversationNode, 'knowledge-bundle': KnowledgeBundleNode, interactive: InteractiveNodeLoader, pdf: PDFNodeLoader, image: ImageNode, multi: MultiModelNode, thread: ConversationThreadNode };
 const edgeTypes: EdgeTypes = { thinking: ThinkingEdge };
 
-function canvasNodeSize(node: SizedNode): { width: number; height: number } {
-  const fallback = node.data.role === 'interactive' ? DEFAULT_INTERACTIVE_SIZE
-    : node.data.role === 'assistant' ? DEFAULT_ANSWER_SIZE
-      : node.data.nodeType === 'multi' ? (multiModelGenerationKind(node.data) === 'interactive' ? DEFAULT_MULTI_INTERACTIVE_SIZE : DEFAULT_MULTI_MODEL_SIZE) : { width: 280, height: 120 };
-  return {
-    width: node.measured?.width ?? styleDimension(node.style?.width) ?? fallback.width,
-    height: node.measured?.height ?? styleDimension(node.style?.height) ?? fallback.height,
-  };
+function outlineJumpTarget(nodes: ConversationFlowNode[], edges: ConversationEdge[], id: string, pinnedId: string | null, rootIds: readonly string[]) {
+  const node = nodes.find(item => item.id === id);
+  const answer = node?.data.nodeType === 'question'
+    ? edges.find(edge => edge.source === id && nodes.find(item => item.id === edge.target)?.data.role === 'assistant')
+    : null;
+  const messageId = answer?.target ?? id;
+  const layout = visibleLayoutGraph(nodes, edges, pinnedId, rootIds).nodes;
+  const target = layout.find(item => item.id === messageId)
+    ?? layout.find(item => item.data.threadMessageIds?.includes(messageId));
+  return target && { node: target, messageId };
 }
 
-const VIEWPORT_STORAGE_PREFIX = 'resprout.canvas-viewport.v1.';
-
-function readCanvasViewport(sessionId: string): Viewport | null {
-  try {
-    const value: unknown = JSON.parse(localStorage.getItem(`${VIEWPORT_STORAGE_PREFIX}${sessionId}`) ?? 'null');
-    if (typeof value !== 'object' || value === null
-      || !('x' in value) || typeof value.x !== 'number' || !Number.isFinite(value.x)
-      || !('y' in value) || typeof value.y !== 'number' || !Number.isFinite(value.y)
-      || !('zoom' in value) || typeof value.zoom !== 'number' || !Number.isFinite(value.zoom)) return null;
-    return { x: value.x, y: value.y, zoom: Math.max(0.2, Math.min(2, value.zoom)) };
-  } catch {
-    return null;
+function jumpToLayoutTarget(fitView: ReturnType<typeof useReactFlow>['fitView'], target: ConversationFlowNode, messageId: string, sessionId: string): void {
+  void enqueueViewportTransition(sessionId, () => awaitViewportOperation(sessionId,
+    fitView({ nodes: [{ id: target.id }], padding: 0.5, duration: 260, maxZoom: 1.15 })));
+  if (target.data.threadRootId) {
+    window.dispatchEvent(new CustomEvent('resprout:reveal-thread-message', {
+      detail: { rootId: target.data.threadRootId, messageId },
+    }));
   }
-}
-
-function saveCanvasViewport(sessionId: string, viewport: Viewport): void {
-  try {
-    localStorage.setItem(`${VIEWPORT_STORAGE_PREFIX}${sessionId}`, JSON.stringify(viewport));
-  } catch {}
 }
 
 function Canvas({ onMessage, onOpenSettings }: { onMessage: (message: string) => void; onOpenSettings: () => void }) {
   const nodes = useStore(state => state.nodes);
   const edges = useStore(state => state.edges);
-  const sessionId = useStore(state => state.session.id);
+  const session = useStore(state => state.session);
+  const sessionId = session.id;
+  const pinnedNodeId = useStore(state => state.pinnedNodeId);
+  const projected = useMemo(() => projectKnowledgeBundle(nodes, edges, session, pinnedNodeId), [nodes, edges, session, pinnedNodeId]);
+  const knowledgeFocusId = useStore(state => state.knowledgeFocusId);
+  const nodesInitialized = useNodesInitialized();
   const conversationRootIds = useStore(state => state.conversationRootIds);
   const [initialViewport] = useState(() => readCanvasViewport(sessionId));
-  const { flowNodes, flowEdges } = useFlowGraph(nodes, edges);
+  const { flowNodes, flowEdges } = useFlowGraph(projected.nodes, projected.edges);
   const nodeDragging = nodes.some(node => node.dragging);
   const onNodesChange = useStore(state => state.onNodesChange);
   const onEdgesChange = useStore(state => state.onEdgesChange);
   const onConnect = useStore(state => state.onConnect);
-  const pinnedNodeId = useStore(state => state.pinnedNodeId);
-  const pinnedPanelWidth = useStore(state => state.pinnedPanelWidth);
-  const previousPinnedIdRef = useRef<string | null>(null);
-  const { screenToFlowPosition, fitView, getViewport, setViewport } = useReactFlow();
-  const applyPinnedDock = useCallback(() => {
-    const state = useStore.getState();
-    const id = state.pinnedNodeId;
-    const panelWidth = state.pinnedPanelWidth;
-    if (!id || !panelWidth) return;
-    const node = state.nodes.find(item => item.id === id);
-    if (!node) return;
-    const zoom = getViewport().zoom || 1;
-    const topLeft = screenToFlowPosition({ x: 0, y: 0 });
-    useStore.setState(current => ({
-      nodes: current.nodes.map(item => item.id === id ? {
-        ...item,
-        position: { x: topLeft.x, y: topLeft.y },
-        style: { ...item.style, width: panelWidth / zoom, height: window.innerHeight / zoom },
-      } : item),
-      pinnedDockTick: current.pinnedDockTick + 1,
-    }));
-  }, [getViewport, screenToFlowPosition]);
-  const previousNodeIds = useRef<Set<string>>(new Set());
+  const { screenToFlowPosition, fitView, getViewport } = useReactFlow();
   const [connectionMenu, setConnectionMenu] = useState<ConnectionMenu | null>(null);
   const [createNodeMenu, setCreateNodeMenu] = useState<CreateNodeMenu | null>(null);
   const canvasHostRef = useRef<HTMLDivElement>(null);
@@ -914,7 +336,9 @@ function Canvas({ onMessage, onOpenSettings }: { onMessage: (message: string) =>
       if (Math.hypot(state.current.x - state.start.x, state.current.y - state.start.y) < 5) return;
       const topLeft = screenToFlowPosition({ x: Math.min(state.start.x, state.current.x), y: Math.min(state.start.y, state.current.y) });
       const bottomRight = screenToFlowPosition({ x: Math.max(state.start.x, state.current.x), y: Math.max(state.start.y, state.current.y) });
-      const next = useStore.getState().nodes.map(node => {
+      const current = useStore.getState();
+      const next = current.nodes.map(node => {
+        if (current.session.knowledgeGroups?.length && current.session.knowledgeBundleCollapsed !== false && !node.data.knowledgeGroupId) return node;
         const size = canvasNodeSize(node);
         const hit = node.position.x < bottomRight.x && node.position.x + size.width > topLeft.x
           && node.position.y < bottomRight.y && node.position.y + size.height > topLeft.y;
@@ -988,138 +412,28 @@ function Canvas({ onMessage, onOpenSettings }: { onMessage: (message: string) =>
     };
   }, []);
 
-  const nodeIdsKey = nodes.map(node => node.id).join('|');
+  useNodeReveal(initialViewport, conversationRootIds, canvasHostRef);
+
   useEffect(() => {
-    const currentNodes = useStore.getState().nodes;
-    const currentEdges = useStore.getState().edges;
-    const initialLoad = previousNodeIds.current.size === 0;
-    const initialFitAll = initialLoad && currentNodes.length > 1;
-    const addedNodes = currentNodes.filter(node => !previousNodeIds.current.has(node.id));
-    let manualAddition = false;
-    for (const node of addedNodes) manualAddition = consumeManualNodeCreation(node.id) || manualAddition;
-    previousNodeIds.current = new Set(currentNodes.map(node => node.id));
-    if (!addedNodes.length || (initialLoad && initialViewport)) return;
-    if (!initialFitAll && manualAddition) return;
-    const latest = addedNodes[addedNodes.length - 1];
-    if (!latest) return;
-    const layoutNodes = visibleLayoutGraph(currentNodes, currentEdges, null, conversationRootIds).nodes;
-    const latestLayout = layoutNodes.find(node => node.id === latest.id)
-      ?? layoutNodes.find(node => node.data.threadMessageIds?.includes(latest.id));
-    const positionedLatest = latestLayout ?? latest;
-    const hostBounds = canvasHostRef.current?.getBoundingClientRect();
-    if (!initialFitAll && hostBounds) {
-      const viewport = getViewport();
-      const size = canvasNodeSize(positionedLatest);
-      const left = hostBounds.left + viewport.x + positionedLatest.position.x * viewport.zoom;
-      const top = hostBounds.top + viewport.y + positionedLatest.position.y * viewport.zoom;
-      const right = left + size.width * viewport.zoom;
-      const bottom = top + size.height * viewport.zoom;
-      const margin = 24;
-      if (left >= hostBounds.left + margin && top >= hostBounds.top + margin
-        && right <= hostBounds.right - margin && bottom <= hostBounds.bottom - margin) return;
-    }
-    const focusIds = new Set([positionedLatest.id]);
-    const parentEdge = currentEdges.find(edge => edge.target === latest.id);
-    if (parentEdge) {
-      focusIds.add(parentEdge.source);
-      const question = currentNodes.find(node => node.id === parentEdge.source);
-      if (latest.data.role === 'assistant') {
-        for (const edge of currentEdges.filter(item => item.source === parentEdge.source)) {
-          if (currentNodes.find(node => node.id === edge.target)?.data.role === 'assistant') focusIds.add(edge.target);
-        }
+    if (!knowledgeFocusId || !nodesInitialized) return;
+    const current = useStore.getState();
+    if (current.knowledgeFocusId !== knowledgeFocusId) return;
+    const target = outlineJumpTarget(current.nodes, current.edges, knowledgeFocusId, null, current.conversationRootIds);
+    if (!target || !flowNodes.some(node => node.id === target.node.id)) return;
+    const frame = requestAnimationFrame(() => {
+      if (useStore.getState().knowledgeFocusId !== knowledgeFocusId) return;
+      useStore.setState({ knowledgeFocusId: null });
+      if (target.node.data.knowledgeSources?.length && current.session.knowledgeBundleCollapsed !== false) {
+        void enqueueViewportTransition(current.session.id, () => awaitViewportOperation(current.session.id,
+          fitView({ nodes: [{ id: knowledgeBundleId(current.session.id) }, { id: target.node.id }], padding: 0.18, duration: 260, maxZoom: 1 })));
+      } else {
+        jumpToLayoutTarget(fitView, target.node, target.messageId, current.session.id);
       }
-      if (latest.data.role === 'assistant' && question?.data.nodeType === 'question') {
-        const sourceEdge = currentEdges.find(edge => edge.target === question.id);
-        if (sourceEdge) focusIds.add(sourceEdge.source);
-      }
-    }
-    const mappedFocusIds = new Set(Array.from(focusIds, id => layoutNodes.find(node => node.id === id)
-      ?? layoutNodes.find(node => node.data.threadMessageIds?.includes(id))).filter(node => node).map(node => node!.id));
-    const focusNodes = (initialFitAll ? layoutNodes.map(node => ({ id: node.id })) : Array.from(mappedFocusIds, id => ({ id })));
-    if (!focusNodes.length) return;
-    requestAnimationFrame(() => fitView({
-      nodes: focusNodes,
-      padding: 0.12,
-      duration: 250,
-      maxZoom: 1,
-    }));
-  }, [nodeIdsKey, fitView, getViewport, initialViewport, conversationRootIds]);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [knowledgeFocusId, nodesInitialized, flowNodes, fitView]);
 
-  useOnViewportChange({
-    onChange: ({ zoom }) => {
-      canvasHostRef.current?.style.setProperty('--node-drag-outset', `${12 / zoom}px`);
-      if (useStore.getState().pinnedNodeId) applyPinnedDock();
-    },
-  });
-
-  // 滚动平移等场景 onChange 不一定每帧触发：固定期间用 rAF 兜底，视口一变立即重停靠。
-  useEffect(() => {
-    if (!pinnedNodeId) return;
-    let raf = 0;
-    let lastKey = '';
-    const loop = () => {
-      const viewport = getViewport();
-      const key = `${viewport.x},${viewport.y},${viewport.zoom}`;
-      if (key !== lastKey) {
-        lastKey = key;
-        applyPinnedDock();
-      }
-      raf = requestAnimationFrame(loop);
-    };
-    raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
-  }, [pinnedNodeId, getViewport, applyPinnedDock]);
-
-  useEffect(() => {
-    const state = useStore.getState();
-    const prevId = previousPinnedIdRef.current;
-    if (prevId && prevId !== state.pinnedNodeId) {
-      const restore = state.pinnedRestore;
-      if (restore) {
-        // 固定期间只有子树可见，子树节点可能被拖动或整理过，视口也可能被平移：按固定前的快照整体还原。
-        const savedById = new Map(restore.nodes.map(item => [item.id, item]));
-        useStore.setState(current => ({
-          nodes: current.nodes.map(node => {
-            const saved = savedById.get(node.id);
-            if (!saved) return node;
-            return {
-              ...node,
-              position: { x: saved.x, y: saved.y },
-              style: { ...node.style, width: saved.width, height: saved.height },
-            };
-          }),
-          pinnedRestore: null,
-        }));
-        setViewport(restore.viewport, { duration: 0 });
-      }
-    }
-    previousPinnedIdRef.current = state.pinnedNodeId;
-    if (!state.pinnedNodeId) return;
-    const node = state.nodes.find(item => item.id === state.pinnedNodeId);
-    if (!node) return;
-    if (!useStore.getState().pinnedRestore) {
-      useStore.setState({
-        pinnedRestore: {
-          nodes: state.nodes.map(item => {
-            const size = canvasNodeSize(item);
-            return { id: item.id, x: item.position.x, y: item.position.y, width: size.width, height: size.height };
-          }),
-          viewport: getViewport(),
-        },
-      });
-    }
-    applyPinnedDock();
-  }, [pinnedNodeId, applyPinnedDock, getViewport, setViewport]);
-
-  useEffect(() => {
-    applyPinnedDock();
-  }, [pinnedPanelWidth, applyPinnedDock]);
-
-  useEffect(() => {
-    const onResize = () => applyPinnedDock();
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
-  }, [applyPinnedDock]);
+  usePinnedDock(sessionId, canvasHostRef);
 
   useEffect(() => {
     if (!connectionMenu && !createNodeMenu) return;
@@ -1169,6 +483,12 @@ function Canvas({ onMessage, onOpenSettings }: { onMessage: (message: string) =>
     <div
       ref={canvasHostRef}
       className={`canvas-host${pointerGestureActive ? ' is-pointer-gesture' : ''}`}
+      onPointerDownCapture={event => {
+        const nodeElement = closestElement(event.target, '.react-flow__node, .pinned-panel');
+        const nodeId = nodeElement?.getAttribute('data-id') ?? nodeElement?.getAttribute('data-node-id');
+        if (nodeId) useStore.getState().setActiveNode(nodeId);
+        else if (closestElement(event.target, '.react-flow__pane')) useStore.getState().setActiveNode(null);
+      }}
       onDragEnter={event => {
         if (!event.dataTransfer.types.includes('Files')) return;
         event.preventDefault();
@@ -1202,7 +522,8 @@ function Canvas({ onMessage, onOpenSettings }: { onMessage: (message: string) =>
           setConnectionMenu(null);
           setCreateNodeMenu(null);
         }}
-        onMoveStart={() => {
+        onMoveStart={event => {
+          if (event) settleViewportOperations(sessionId);
           setPanning(true);
           setConnectionMenu(null);
           setCreateNodeMenu(null);
@@ -1250,7 +571,17 @@ function Canvas({ onMessage, onOpenSettings }: { onMessage: (message: string) =>
         defaultViewport={initialViewport ?? { x: 0, y: 0, zoom: 1 }}
         onMoveEnd={(_event, viewport) => {
           setPanning(false);
-          saveCanvasViewport(sessionId, viewport);
+          const latest = getViewport();
+          if (Math.abs(viewport.x - latest.x) < 0.01
+            && Math.abs(viewport.y - latest.y) < 0.01
+            && Math.abs(viewport.zoom - latest.zoom) < 0.0001) {
+            settleViewportOperations(sessionId, viewport);
+          }
+          const current = useStore.getState();
+          const pinnedViewport = current.pinnedRestore
+            ? pinnedExitViewport(current, canvasHostRef.current?.getBoundingClientRect() ?? null)
+            : null;
+          saveCanvasViewport(sessionId, pinnedViewport ?? viewport);
         }}
         deleteKeyCode={['Backspace', 'Delete']}
         minZoom={0.2}
@@ -1386,90 +717,6 @@ function Canvas({ onMessage, onOpenSettings }: { onMessage: (message: string) =>
   );
 }
 
-const DOCK_ICONS = {
-  home: (
-    <>
-      <path d="M4 10.5 12 4l8 6.5V20a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1z" />
-      <path d="M9.5 21v-6h5v6" />
-    </>
-  ),
-  plus: <path d="M12 5v14M5 12h14" />,
-  web: (
-    <>
-      <circle cx="12" cy="12" r="9" />
-      <path d="M3 12h18" />
-      <path d="M12 3a13.5 13.5 0 0 1 0 18a13.5 13.5 0 0 1 0-18" />
-    </>
-  ),
-  backup: (
-    <>
-      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-      <path d="m7 10 5 5 5-5" />
-      <path d="M12 15V3" />
-    </>
-  ),
-  settings: (
-    <>
-      <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.38a2 2 0 0 0-.73-2.73l-.15-.09a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
-      <circle cx="12" cy="12" r="3" />
-    </>
-  ),
-  fit: (
-    <>
-      <path d="M9 3H5a2 2 0 0 0-2 2v4" />
-      <path d="M15 3h4a2 2 0 0 1 2 2v4" />
-      <path d="M21 15v4a2 2 0 0 1-2 2h-4" />
-      <path d="M3 15v4a2 2 0 0 0 2 2h4" />
-    </>
-  ),
-  nodes: (
-    <>
-      <path d="m12 3 9 5-9 5-9-5 9-5Z" />
-      <path d="m3 12 9 5 9-5" />
-      <path d="m3 16 9 5 9-5" />
-    </>
-  ),
-  layout: (
-    <>
-      <rect x="3" y="3" width="7" height="7" rx="2" />
-      <rect x="14" y="3" width="7" height="7" rx="2" />
-      <rect x="3" y="14" width="7" height="7" rx="2" />
-      <rect x="14" y="14" width="7" height="7" rx="2" />
-    </>
-  ),
-  interactive: (
-    <>
-      <path d="m9 9 5 12 2.5-5.5L22 13Z" />
-      <path d="M12 2v3M4.2 4.2l2.1 2.1M2 12h3" />
-    </>
-  ),
-  user: (
-    <>
-      <circle cx="12" cy="8" r="3.5" />
-      <path d="M5 20a7 7 0 0 1 14 0" />
-    </>
-  ),
-  bot: (
-    <>
-      <rect x="4" y="8" width="16" height="11" rx="3" />
-      <path d="M12 4v4" />
-      <circle cx="9" cy="13" r="1" />
-      <circle cx="15" cy="13" r="1" />
-      <path d="M9 16h6" />
-    </>
-  ),
-} satisfies Record<string, ReactNode>;
-
-type DockIconName = keyof typeof DOCK_ICONS;
-
-function DockIcon({ name }: { name: DockIconName }) {
-  return (
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      {DOCK_ICONS[name]}
-    </svg>
-  );
-}
-
 type SurfaceProps = {
   as?: ElementType;
   className?: string;
@@ -1498,8 +745,9 @@ function Workspace({ onHome }: { onHome: () => void }) {
   const session = useStore(state => state.session);
   const nodes = useStore(state => state.nodes);
   const edges = useStore(state => state.edges);
-  const conversationRootIds = useStore(state => state.conversationRootIds);
-  const pinnedNodeId = useStore(state => state.pinnedNodeId);
+  const knowledgePending = useStore(state => state.knowledgePending);
+  const knowledgeError = useStore(state => state.knowledgeError);
+  const refineKnowledge = useStore(state => state.refineKnowledge);
   const loadProviders = useStore(state => state.loadProviders);
   const webSearchEnabled = useStore(state => state.webSearchEnabled);
   const setWebSearchEnabled = useStore(state => state.setWebSearchEnabled);
@@ -1509,8 +757,17 @@ function Workspace({ onHome }: { onHome: () => void }) {
   const [searchKeyInput, setSearchKeyInput] = useState('');
   const [searchKeySaving, setSearchKeySaving] = useState(false);
   const [searchKeyError, setSearchKeyError] = useState('');
-  const { screenToFlowPosition, fitView } = useReactFlow();
+  const { screenToFlowPosition, fitView, getViewport, setCenter, setViewport } = useReactFlow();
   const outlineForest = useMemo(() => buildOutlineForest(nodes, edges), [nodes, edges]);
+
+  function fitAvailableNodes(targetNodes: readonly ConversationFlowNode[], padding: number, duration: number) {
+    const margin = 24;
+    const current = useStore.getState();
+    const fitPadding: FitViewOptions['padding'] = current.pinnedNodeId && current.pinnedPanelWidth !== null
+      ? { left: `${current.pinnedPanelWidth + margin}px`, right: `${margin}px`, top: `${margin}px`, bottom: `${margin}px` }
+      : padding;
+    return fitView({ nodes: targetNodes.map(node => ({ id: node.id })), padding: fitPadding, duration });
+  }
 
 
   useEffect(() => {
@@ -1545,18 +802,10 @@ function Workspace({ onHome }: { onHome: () => void }) {
 
   const persistSession = useCallback(async () => {
     const current = useStore.getState();
-    let nodes = current.nodes;
-    if (current.pinnedNodeId && current.pinnedRestore) {
-      const saved = current.pinnedRestore.nodes.find(item => item.id === current.pinnedNodeId);
-      if (saved) {
-        const pinnedNodeId = current.pinnedNodeId;
-        nodes = nodes.map(node => node.id === pinnedNodeId ? {
-          ...node,
-          position: { x: saved.x, y: saved.y },
-          style: { ...node.style, width: saved.width, height: saved.height },
-          measured: { width: saved.width, height: saved.height },
-        } : node);
-      }
+    const nodes = normalizedCanvasNodes(current);
+    if (current.pinnedRestore) {
+      const viewport = pinnedExitViewport(current, canvasRef.current?.getBoundingClientRect() ?? null);
+      if (viewport) saveCanvasViewport(current.session.id, viewport);
     }
     if (!nodes.length && !await hasSessionRecord(current.session.id)) return;
     await saveSessionSnapshot(exportSessionSnapshot(current.session, nodes, current.edges, current.conversationRootIds));
@@ -1627,7 +876,36 @@ function Workspace({ onHome }: { onHome: () => void }) {
   }
 
   async function goHome() {
+    const sessionId = useStore.getState().session.id;
     try {
+      await waitForViewportIdle(sessionId);
+      const current = useStore.getState();
+      if (current.session.id !== sessionId) return;
+      const pinnedId = current.pinnedRestore?.pinnedId ?? current.pinnedNodeId;
+      if (pinnedId && current.pinnedRestore) {
+        // 离开固定会话前完成与主动取消固定相同的布局归一化，避免主页重开读取停靠几何。
+        const restored = restorePinnedCanvas(current, pinnedId);
+        if (restored) {
+          const zoom = current.pinnedRestore.viewport.zoom;
+          const anchor = restored.anchor;
+          useStore.setState({ nodes: restored.nodes, pinnedNodeId: null, pinnedRestore: null });
+          await enqueueViewportTransition(sessionId, async () => {
+            await nextAnimationFrame();
+            await nextAnimationFrame();
+            const latest = useStore.getState();
+            if (latest.session.id !== sessionId || latest.pinnedNodeId) return;
+            if (anchor) {
+              await awaitViewportOperation(sessionId,
+                setCenter(anchor.position.x + anchor.width / 2, anchor.position.y + anchor.height / 2, { zoom, duration: 0 }));
+            } else if (latest.nodes.length) {
+              await awaitViewportOperation(sessionId, fitView({ padding: 0.12, duration: 0, maxZoom: 1 }));
+            }
+          });
+        }
+      }
+      await waitForViewportIdle(sessionId);
+      if (useStore.getState().session.id !== sessionId) return;
+      saveCanvasViewport(sessionId, getViewport());
       await persistSession();
     } catch (error) {
       setMessage(`保存失败，尚未返回主页：${errorMessage(error)}`);
@@ -1648,90 +926,71 @@ function Workspace({ onHome }: { onHome: () => void }) {
   }
 
   function jumpToNode(id: string) {
-    const node = nodes.find(item => item.id === id);
-    const answer = node?.data.nodeType === 'question'
-      ? edges.find(edge => edge.source === id && nodes.find(item => item.id === edge.target)?.data.role === 'assistant')
-      : null;
-    const targetId = answer?.target ?? id;
-    const layoutNodes = visibleLayoutGraph(nodes, edges, pinnedNodeId, conversationRootIds).nodes;
-    const target = layoutNodes.find(item => item.id === targetId)
-      ?? layoutNodes.find(item => item.data.threadMessageIds?.includes(targetId));
-    if (!target) return;
-    fitView({ nodes: [{ id: target.id }], padding: 0.5, duration: 260, maxZoom: 1.15 });
-    if (target.data.threadRootId) {
-      window.dispatchEvent(new CustomEvent('resprout:reveal-thread-message', {
-        detail: { rootId: target.data.threadRootId, messageId: targetId },
-      }));
-    }
+    useStore.getState().revealKnowledgeNode(id);
   }
 
   function fitCanvas() {
-    const layoutNodes = visibleLayoutGraph(nodes, edges, pinnedNodeId, conversationRootIds).nodes;
-    const targetNodes = pinnedNodeId ? layoutNodes.filter(node => node.id !== pinnedNodeId) : layoutNodes;
+    const current = useStore.getState();
+    const prepared = prepareCanvasLayout(current, current.pinnedNodeId);
+    if (!prepared.graph.nodes.length) return;
+    const targetNodes = prepared.graph.nodes.filter(node => !isPinnedLayoutNode(node, current.pinnedNodeId));
     if (!targetNodes.length) return;
-    fitView({ nodes: targetNodes.map(node => ({ id: node.id })), padding: 0.12, duration: 220 });
+    const sessionId = current.session.id;
+    const pinnedAtRequest = current.pinnedNodeId;
+    void enqueueViewportTransition(sessionId, async () => {
+      const latest = useStore.getState();
+      if (latest.session.id !== sessionId || latest.pinnedNodeId !== pinnedAtRequest) return;
+      await awaitViewportOperation(sessionId, fitAvailableNodes(targetNodes, 0.12, 220));
+    });
   }
 
   function arrangeLayout() {
-    const layoutGraph = visibleLayoutGraph(nodes, edges, pinnedNodeId, conversationRootIds);
-    const graphNodes = pinnedNodeId ? layoutGraph.nodes.filter(node => node.id !== pinnedNodeId) : layoutGraph.nodes;
-    const graphEdges = pinnedNodeId ? layoutGraph.edges.filter(edge => edge.source !== pinnedNodeId && edge.target !== pinnedNodeId) : layoutGraph.edges;
-    const selected = graphNodes.filter(node => node.selected);
-    if (selected.length >= 2) {
-      const ids = new Set(selected.map(node => node.id));
-      const subEdges = graphEdges.filter(edge => ids.has(edge.source) && ids.has(edge.target));
-      const tidied = tidyLayout(selected, subEdges);
-      const byId = new Map(tidied.map(node => [node.id, node]));
-      const minX = Math.min(...selected.map(node => node.position.x));
-      const minY = Math.min(...selected.map(node => node.position.y));
-      let tidyMinX = Number.POSITIVE_INFINITY;
-      let tidyMinY = Number.POSITIVE_INFINITY;
-      for (const node of tidied) {
-        tidyMinX = Math.min(tidyMinX, node.position.x);
-        tidyMinY = Math.min(tidyMinY, node.position.y);
-      }
-      const offsetX = minX - (Number.isFinite(tidyMinX) ? tidyMinX : 0);
-      const offsetY = minY - (Number.isFinite(tidyMinY) ? tidyMinY : 0);
-      useStore.setState({
-        nodes: nodes.map(node => {
-          const tidiedNode = byId.get(node.id) ?? byId.get(conversationThreadId(node.id));
-          return ids.has(node.id) && tidiedNode
-            ? { ...node, position: { x: tidiedNode.position.x + offsetX, y: tidiedNode.position.y + offsetY } }
-            : node;
-        }),
-      });
-      requestAnimationFrame(() => requestAnimationFrame(() => {
-        fitView({ nodes: selected.map(node => ({ id: node.id })), padding: 0.15, duration: 320 });
-      }));
-      return;
-    }
-    if (graphNodes.length < 2) {
-      fitCanvas();
-      return;
-    }
-    const tidied = tidyLayout(graphNodes, graphEdges);
-    const byId = new Map(tidied.map(node => [node.id, node]));
-    useStore.setState({
-      nodes: nodes.map(node => {
-        const tidiedNode = byId.get(node.id) ?? byId.get(conversationThreadId(node.id));
-        return tidiedNode ? { ...node, position: tidiedNode.position } : node;
-      }),
+    const current = useStore.getState();
+    const sessionId = current.session.id;
+    const pinnedAtRequest = current.pinnedNodeId;
+    const prepared = prepareCanvasLayout(current, pinnedAtRequest);
+    const { graphNodes, graphEdges } = prepared;
+    if (!graphNodes.length) return;
+    const selected = graphNodes.filter(node => node.selected && !isPinnedLayoutNode(node, pinnedAtRequest));
+    const selectedIds = new Set(selected.map(node => node.id));
+    const subEdges = graphEdges.filter(edge => selectedIds.has(edge.source) && selectedIds.has(edge.target));
+    const useSelection = selected.length >= 2;
+    const graph = useSelection ? { nodes: selected, edges: subEdges } : prepared.graph;
+    const hostBounds = canvasRef.current?.getBoundingClientRect();
+    if (!hostBounds) return;
+    const focus = chooseLayoutFocus(graph, getViewport(), hostBounds, pinnedAtRequest, current.pinnedPanelWidth);
+    const layoutPrepared = useSelection
+      ? { ...prepared, graph, graphNodes: selected, graphEdges: subEdges }
+      : prepared;
+    const tidied = tidyCanvasLayout(current, pinnedAtRequest, layoutPrepared, pinnedAtRequest, focus);
+    useStore.setState({ nodes: tidied.nodes });
+    const focusBounds = tidied.focusBounds;
+    if (!focusBounds) return;
+    void enqueueViewportTransition(sessionId, async () => {
+      await nextAnimationFrame();
+      await nextAnimationFrame();
+      const latest = useStore.getState();
+      if (latest.session.id !== sessionId || latest.pinnedNodeId !== pinnedAtRequest) return;
+      const host = canvasRef.current?.getBoundingClientRect();
+      if (!host) return;
+      const target = viewportForFocus(focusBounds, getViewport().zoom, host,
+        pinnedAtRequest ? latest.pinnedPanelWidth ?? 0 : 0);
+      await awaitViewportOperation(sessionId, setViewport(target, { duration: 260 }), target);
     });
-    requestAnimationFrame(() => requestAnimationFrame(() => {
-      fitView({ nodes: graphNodes.map(node => ({ id: node.id })), padding: 0.12, duration: 320 });
-    }));
   }
 
   async function save() {
     try {
-      const json = await exportSessionBackup(useStore.getState().session, nodes, edges, conversationRootIds);
+      const current = useStore.getState();
+      const snapshotNodes = normalizedCanvasNodes(current);
+      const json = await exportSessionBackup(current.session, snapshotNodes, current.edges, current.conversationRootIds);
       const url = URL.createObjectURL(new Blob([json], { type: 'application/json' }));
       const link = document.createElement('a');
       link.href = url;
-      link.download = `${useStore.getState().session.title}.resprout.json`;
+      link.download = `${current.session.title}.resprout.json`;
       link.click();
       setTimeout(() => URL.revokeObjectURL(url), 0);
-      setMessage(`已备份 ${nodes.length} 个节点及其附件`);
+      setMessage(`已备份 ${snapshotNodes.length} 个节点及其附件`);
     } catch (error) {
       setMessage(`备份失败：${errorMessage(error)}`);
     }
@@ -1764,6 +1023,12 @@ function Workspace({ onHome }: { onHome: () => void }) {
           </div>
         )}
       </main>
+      {(knowledgePending || knowledgeError) && (
+        <Surface className="knowledge-toolbar">
+          {knowledgePending && <span role="status">正在提炼原问答…</span>}
+          {knowledgeError && <span role="alert">{knowledgeError}</span>}
+        </Surface>
+      )}
       <Surface as="nav" className="dock" aria-label="画布工具栏">
         <button type="button" className="primary" onClick={addNode} aria-label="新建问题" title="新建问题"><DockIcon name="plus" /><span className="dock-label">新建</span></button>
         <button type="button" onClick={fitCanvas} aria-label="显示全部" title="显示全部"><DockIcon name="fit" /><span className="dock-label">全览</span></button>
@@ -1775,6 +1040,9 @@ function Workspace({ onHome }: { onHome: () => void }) {
           canvasRef={canvasRef}
           onJump={jumpToNode}
         />
+        <button type="button" aria-label="提炼知识" title="从原画布的追问中提炼知识" disabled={knowledgePending} onClick={() => void refineKnowledge()}>
+          <DockIcon name="refine" /><span className="dock-label">提炼</span>
+        </button>
         <button
           type="button"
           onClick={arrangeLayout}
@@ -1828,7 +1096,7 @@ function Workspace({ onHome }: { onHome: () => void }) {
           <div className="settings-panel provider-form search-guide-panel">
             <div className="settings-titlebar"><h2>开启联网搜索</h2></div>
             <p className="search-guide-text">开启后，回答前模型会自行判断是否需要检索互联网最新信息，并整理为附带来源链接的答复。</p>
-            <p className="search-guide-text">搜索服务由 DeepSeek 提供，按成功请求计费（约 ¥5 / 1000 次，失败不计费），API Key 仅保存在本机，可前往 platform.deepseek.com 获取。已配置 DeepSeek 供应商时会自动复用其 Key，无需重复填写。</p>
+            <p className="search-guide-text">搜索服务由 DeepSeek 提供，按成功请求计费（约 ¥5 / 1000 次，失败不计费），API Key 仅保存在本机，可前往 platform.deepseek.com 获取。优先使用搜索专用 Key；未填写时会复用已配置的 DeepSeek 供应商 Key。</p>
             <label>DeepSeek API Key
               <input
                 type="password"
@@ -1857,6 +1125,16 @@ function Workspace({ onHome }: { onHome: () => void }) {
 
 export default function App() {
   const [page, setPage] = useState<'home' | 'workspace'>('home');
+
+  useEffect(() => {
+    setCanvasSnapshotNormalizer(state => ({
+      session: state.session,
+      nodes: normalizedCanvasNodes(state),
+      edges: state.edges,
+      conversationRootIds: state.conversationRootIds,
+    }));
+    return () => setCanvasSnapshotNormalizer(null);
+  }, []);
 
   function newSession() {
     cacheCurrentSession();

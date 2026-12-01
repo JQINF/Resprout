@@ -53,7 +53,7 @@ export function measureQuoteRects(root: HTMLElement, quote: string, sourceQuote 
     if (math) return mathContentRects(math);
   }
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, node =>
-    node.parentElement?.closest('.katex-mathml') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT);
+    node.parentElement?.closest('.katex-mathml, .knowledge-sources, .knowledge-source-overview') ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT);
   const nodes: { node: Text; start: number }[] = [];
   let haystack = '';
   let node = walker.nextNode();

@@ -11,7 +11,8 @@ export interface NodeSize {
   height: number;
 }
 
-export const DEFAULT_ANSWER_SIZE: NodeSize = { width: 720, height: 480 };
+/** 新回答卡片的默认竖向尺寸，宽:高 = 3:4.5。 */
+export const DEFAULT_ANSWER_SIZE: NodeSize = { width: 480, height: 720 };
 export const DEFAULT_CONVERSATION_SIZE: NodeSize = { width: 720, height: 640 };
 export const NODE_HORIZONTAL_GAP = 72;
 export const NODE_VERTICAL_GAP = 48;
@@ -135,12 +136,26 @@ export const DEFAULT_INTERACTIVE_SIZE = interactiveNodeSize(1200);
 
 export type SessionTemplate = 'learning' | 'project';
 
+export interface KnowledgeGroup {
+  id: string;
+  title: string;
+  createdAt: number;
+}
+
+export interface KnowledgeSource {
+  nodeId: string;
+  label: string;
+  sections?: string[];
+}
+
 export interface Session {
   id: string;
   title: string;
   template: SessionTemplate;
   createdAt: string;
   updatedAt?: string;
+  knowledgeGroups?: KnowledgeGroup[];
+  knowledgeBundleCollapsed?: boolean;
 }
 
 export function createSession(): Session {
@@ -178,7 +193,7 @@ export interface Highlight {
 
 export type NodeRole = 'user' | 'assistant' | 'interactive' | 'reference';
 export type NodeType = 'root' | 'question' | 'chat' | 'interactive' | 'reference' | 'multi';
-export type CanvasNodeType = 'conversation' | 'interactive' | 'pdf' | 'image' | 'multi' | 'thread';
+export type CanvasNodeType = 'conversation' | 'interactive' | 'pdf' | 'image' | 'multi' | 'thread' | 'knowledge-bundle';
 export type AssetKind = 'pdf' | 'image';
 export type ModelInput = 'text' | 'image';
 export type GenerationRunKind = 'answer' | 'interactive';
@@ -258,6 +273,7 @@ export type ConversationNodeData = {
   models?: ModelSelection[];
   generationKind?: GenerationRunKind;
   pending: boolean;
+  thinkingEnabled?: boolean;
   error: string;
   createdAt: number;
   title?: string;
@@ -292,6 +308,9 @@ export type ConversationNodeData = {
   autoFocus?: boolean;
   threadRootId?: string;
   threadMessageIds?: string[];
+  knowledgeGroupId?: string;
+  knowledgeSources?: KnowledgeSource[];
+  knowledgeBundle?: { collapsed: boolean; count: number };
 };
 
 export type ConversationEdgeData = {
@@ -306,6 +325,7 @@ export type ConversationEdgeData = {
   renderLayer?: number;
   threadRootId?: string;
   sourceMessageId?: string;
+  knowledgeLink?: boolean;
 };
 
 export type ConversationNode = Node<ConversationNodeData, CanvasNodeType>;
@@ -447,6 +467,7 @@ export function exportSessionSnapshot(session: Session, nodes: ConversationNode[
         model: node.data.model ?? null,
         models: node.data.models ?? [],
         ...(node.data.nodeType === 'multi' ? { generationKind: multiModelGenerationKind(node.data) } : {}),
+        thinkingEnabled: node.data.thinkingEnabled,
         usage: node.data.usage ?? null,
         position: node.position,
         width: node.measured?.width ?? numericDimension(node.style?.width, 300),
@@ -455,6 +476,8 @@ export function exportSessionSnapshot(session: Session, nodes: ConversationNode[
         createdAt: node.data.createdAt ?? null,
         highlights: node.data.highlights ?? [],
         ...(node.data.threadRootId ? { threadRootId: node.data.threadRootId } : {}),
+        ...(node.data.knowledgeGroupId ? { knowledgeGroupId: node.data.knowledgeGroupId } : {}),
+        ...(node.data.knowledgeSources?.length ? { knowledgeSources: node.data.knowledgeSources } : {}),
       };
     }),
     edges: edges.map(edge => ({
@@ -523,12 +546,24 @@ export function importSession(text: string): SessionSnapshot {
   }
 
   const sessionValue = isRecord(value.session) ? value.session : {};
+  const knowledgeGroups: KnowledgeGroup[] = [];
+  const groupIds = new Set<string>();
+  if (Array.isArray(sessionValue.knowledgeGroups)) {
+    for (const group of sessionValue.knowledgeGroups) {
+      if (!isRecord(group) || typeof group.id !== 'string' || !group.id || groupIds.has(group.id)
+        || typeof group.title !== 'string' || !group.title.trim() || !isFiniteNumber(group.createdAt)) continue;
+      groupIds.add(group.id);
+      knowledgeGroups.push({ id: group.id, title: group.title, createdAt: group.createdAt });
+    }
+  }
   return {
     session: {
       id: String(sessionValue.id ?? crypto.randomUUID()),
       title: String(sessionValue.title ?? '未命名探索'),
       template: sessionValue.template === 'project' ? 'project' : 'learning',
       createdAt: String(sessionValue.createdAt ?? new Date().toISOString()),
+      ...(knowledgeGroups.length ? { knowledgeGroups } : {}),
+      ...(typeof sessionValue.knowledgeBundleCollapsed === 'boolean' ? { knowledgeBundleCollapsed: sessionValue.knowledgeBundleCollapsed } : {}),
     },
     conversationRootIds: Array.isArray(value.conversationRootIds)
       ? [...new Set(value.conversationRootIds.filter((id): id is string => typeof id === 'string' && ids.has(id)))]
@@ -597,6 +632,7 @@ export function importSession(text: string): SessionSnapshot {
           models: multi ? restoredModelSelections(node.models) : undefined,
           generationKind,
           usage: isUsage(node.usage) ? node.usage : null,
+          thinkingEnabled: node.thinkingEnabled === true,
           pending: Boolean(interactiveRunId),
           phase: interactiveRunId ? 'generation' : undefined,
           embeddedPreview,
@@ -616,6 +652,13 @@ export function importSession(text: string): SessionSnapshot {
           createdAt: isFiniteNumber(node.createdAt) ? node.createdAt : Date.now(),
           highlights: sanitizeHighlights(node.highlights),
           threadRootId: typeof node.threadRootId === 'string' && ids.has(node.threadRootId) ? node.threadRootId : undefined,
+          knowledgeGroupId: typeof node.knowledgeGroupId === 'string' && groupIds.has(node.knowledgeGroupId) ? node.knowledgeGroupId : undefined,
+          knowledgeSources: Array.isArray(node.knowledgeSources) ? node.knowledgeSources
+            .flatMap((source): KnowledgeSource[] => {
+              if (!isRecord(source) || typeof source.nodeId !== 'string' || typeof source.label !== 'string') return [];
+              const sections = Array.isArray(source.sections) ? source.sections.filter((section): section is string => typeof section === 'string' && !!section.trim()) : [];
+              return [{ nodeId: source.nodeId, label: source.label, ...(sections.length ? { sections } : {}) }];
+            }) : undefined,
         },
       };
     }),

@@ -64,14 +64,17 @@ import type {
   Usage,
 } from './session.ts';
 import { makeRoomForChild, makeRoomForMultiChildren, makeRoomForPosition, placementNodeBounds } from './node-placement.ts';
-import { buildConversationThreads, conversationThreadForNode, conversationThreadId } from './conversation-thread.ts';
-import { animateNodeRelocations } from './animate-node-relocations.ts';
+import { buildConversationThreads, conversationThreadForNode } from './conversation-thread.ts';
+import { relocateNodesWithAnimation } from './animate-node-relocations.ts';
 import { deletePdfFile, savePdfFile } from './pdf-store.ts';
 import { assetReferencedByOtherSessions, hasSessionRecord, saveSessionSnapshot } from './session-library.ts';
+import { collectKnowledgePaths, refineKnowledge as requestKnowledgeRefinement } from './knowledge-refinement.ts';
+import { knowledgeBundleGeometry, knowledgeBundleId, positionKnowledgeAnswer, positionKnowledgeResults } from './knowledge-bundle.ts';
 
 const interactiveDiagnostics = new DiagnosticBundleStore(24);
 const generationControllers = new Map<string, { controller: AbortController; runId: string }>();
 const reconciliationTokens = new Map<string, symbol>();
+let knowledgeRequest: AbortController | null = null;
 
 export type ProviderKind = PublicProvider['kind'];
 export type ProviderInfo = PublicProvider;
@@ -148,14 +151,23 @@ export interface ResproutStore {
   quickActions: QuickAction[];
   generationRuns: Record<string, GenerationRun>;
   conversationRootIds: string[];
+  knowledgePending: boolean;
+  knowledgeError: string;
+  knowledgeFocusId: string | null;
+  activeNodeId: string | null;
   pinnedNodeId: string | null;
   pinnedPanelWidth: number | null;
-  /** 固定前全部节点的画布几何与视口，取消固定时整体还原。 */
-  pinnedRestore: { nodes: { id: string; x: number; y: number; width: number; height: number }[]; viewport: { x: number; y: number; zoom: number } } | null;
+  /** 固定前的节点几何与视口；取消固定、离开主页或持久化时据此恢复固定节点的原始画布几何。 */
+  pinnedRestore: { pinnedId: string; nodes: { id: string; x: number; y: number; width: number; height: number }[]; viewport: { x: number; y: number; zoom: number } } | null;
   /** 停靠几何每次应用时递增，驱动固定面板重测高亮锚点。 */
   pinnedDockTick: number;
 
   setQuickActions(value: QuickAction[] | ((actions: QuickAction[]) => QuickAction[])): void;
+  setActiveNode(id: string | null): void;
+  refineKnowledge(): Promise<void>;
+  toggleKnowledgeBundle(): void;
+  revealKnowledgeNode(id: string): void;
+  deleteKnowledgeGroup(groupId: string): void;
   pinNode(id: string): void;
   unpinNode(): void;
   setPinnedPanelWidth(width: number): void;
@@ -217,7 +229,8 @@ function numericStyleDimension(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
 }
 
-function placementOccupants(nodes: ConversationNode[], edges: ConversationEdge[], conversationRootIds: readonly string[] = []): ConversationNode[] {
+function placementOccupants(nodes: ConversationNode[], edges: ConversationEdge[], conversationRootIds: readonly string[] = [], groupId?: string, pinnedId?: string | null): ConversationNode[] {
+  nodes = nodes.filter(node => node.data.knowledgeGroupId === groupId);
   const nodeById = new Map(nodes.map(node => [node.id, node]));
   const collapsed = new Set(edges
     .filter(edge => nodeById.get(edge.source)?.data.nodeType === 'question' && nodeById.get(edge.target)?.data.role === 'assistant')
@@ -225,7 +238,7 @@ function placementOccupants(nodes: ConversationNode[], edges: ConversationEdge[]
   const threads = buildConversationThreads(nodes, edges, conversationRootIds);
   const threadByRoot = new Map(threads.map(thread => [thread.rootId, thread]));
   const members = new Set(threads.flatMap(thread => thread.messageIds));
-  return nodes.filter(node => !collapsed.has(node.id)).flatMap(node => {
+  return nodes.filter(node => node.id !== pinnedId && !collapsed.has(node.id)).flatMap(node => {
     const thread = threadByRoot.get(node.id);
     if (thread) return [thread.node];
     return members.has(node.id) ? [] : [node];
@@ -237,9 +250,17 @@ function conversationPlacementSource(
   nodes: ConversationNode[],
   edges: ConversationEdge[],
   conversationRootIds: readonly string[],
+  pinnedId: string | null,
 ): ConversationNode {
   const threads = buildConversationThreads(nodes, edges, conversationRootIds);
-  return conversationThreadForNode(source.id, threads)?.node ?? source;
+  const thread = conversationThreadForNode(source.id, threads);
+  const placementSource = thread?.node ?? source;
+  if (pinnedId && (placementSource.id === pinnedId || thread?.rootId === pinnedId)) {
+    // The dock is scaled with the viewport. Its current style supersedes the canvas measurement.
+    const docked = nodes.find(node => node.id === pinnedId);
+    if (docked) return { ...placementSource, style: docked.style, measured: undefined };
+  }
+  return placementSource;
 }
 
 function loadWebSearchEnabled(): boolean {
@@ -379,6 +400,51 @@ export function consumeManualNodeCreation(id: string): boolean {
   return created;
 }
 
+function revealOriginalForCreation(session: Session, groupId?: string): Session {
+  return !groupId && session.knowledgeGroups?.length && session.knowledgeBundleCollapsed !== false
+    ? { ...session, knowledgeBundleCollapsed: false } : session;
+}
+
+function nodesAfterKnowledgeViewSwitch(state: ResproutStore): ConversationNode[] {
+  const restored = state.pinnedRestore?.nodes.find(node => node.id === state.pinnedRestore?.pinnedId);
+  return state.nodes.map(node => {
+    if (!restored || node.id !== restored.id) {
+      return node.selected || node.dragging ? { ...node, selected: false, dragging: false } : node;
+    }
+    return {
+      ...node,
+      selected: false,
+      dragging: false,
+      position: { x: restored.x, y: restored.y },
+      style: { ...node.style, width: restored.width, height: restored.height },
+      measured: { width: restored.width, height: restored.height },
+    };
+  });
+}
+
+function releaseRemovedNodes(state: ResproutStore, removed: ReadonlySet<string>): void {
+  const sessionId = state.session.id;
+  const removedAssets = new Set<string>();
+  const retainedAssets = new Set<string>();
+  for (const node of state.nodes) {
+    const deleting = removed.has(node.id);
+    if (deleting) {
+      cancelGeneration(sessionId, node.id, 'interactive');
+      cancelGeneration(sessionId, node.id, 'answer');
+      interactiveDiagnostics.delete(`${sessionId}:${node.id}`);
+    }
+    const assets = deleting ? removedAssets : retainedAssets;
+    if (node.data.role === 'reference' && node.data.fileId) assets.add(node.data.fileId);
+    if (node.data.imageAssetId) assets.add(node.data.imageAssetId);
+  }
+  for (const fileId of removedAssets) {
+    if (retainedAssets.has(fileId)) continue;
+    void (async () => {
+      if (!await assetReferencedByOtherSessions(fileId, sessionId)) await deletePdfFile(fileId);
+    })().catch(() => {});
+  }
+}
+
 export const useStore = create<ResproutStore>()((set, get) => ({
   session: createSession(),
   nodes: [],
@@ -390,6 +456,10 @@ export const useStore = create<ResproutStore>()((set, get) => ({
   quickActions: loadQuickActions(),
   generationRuns: {},
   conversationRootIds: [],
+  knowledgePending: false,
+  knowledgeError: '',
+  knowledgeFocusId: null,
+  activeNodeId: null,
   pinnedNodeId: null,
   pinnedPanelWidth: null,
   pinnedRestore: null,
@@ -401,9 +471,120 @@ export const useStore = create<ResproutStore>()((set, get) => ({
     }));
   },
 
+  setActiveNode(id) {
+    set({ activeNodeId: id });
+  },
+
+  toggleKnowledgeBundle() {
+    set(state => {
+      if (!state.session.knowledgeGroups?.length) return state;
+      const collapsed = state.session.knowledgeBundleCollapsed === false;
+      return {
+        session: { ...state.session, knowledgeBundleCollapsed: collapsed },
+        nodes: collapsed ? nodesAfterKnowledgeViewSwitch(state) : state.nodes,
+        ...(collapsed ? { pinnedNodeId: null, pinnedRestore: null, knowledgeFocusId: null } : {}),
+      };
+    });
+  },
+
+  revealKnowledgeNode(id) {
+    const current = get();
+    const node = current.nodes.find(item => item.id === id);
+    if (!node) return;
+    const unpin = Boolean(current.pinnedNodeId);
+    set({
+      session: !node.data.knowledgeGroupId && current.session.knowledgeGroups?.length
+        ? { ...current.session, knowledgeBundleCollapsed: false }
+        : current.session,
+      ...(unpin ? { nodes: nodesAfterKnowledgeViewSwitch(current), pinnedNodeId: null, pinnedRestore: null } : {}),
+      knowledgeFocusId: id,
+    });
+  },
+
+  deleteKnowledgeGroup(groupId) {
+    const current = get();
+    const groups = current.session.knowledgeGroups;
+    if (!groups?.some(group => group.id === groupId)) return;
+
+    const removed = new Set(current.nodes.filter(node => node.data.knowledgeGroupId === groupId).map(node => node.id));
+    const edges = current.edges.filter(edge => !removed.has(edge.source) && !removed.has(edge.target));
+    const unpin = Boolean(current.pinnedNodeId && removed.has(current.pinnedNodeId));
+    const nodes = unpin ? nodesAfterKnowledgeViewSwitch(current) : current.nodes;
+    const restoreOriginal = groups.length === 1 && current.session.knowledgeBundleCollapsed !== false;
+    const original = restoreOriginal ? nodes.find(node => !node.data.knowledgeGroupId) : undefined;
+    set({
+      session: {
+        ...current.session,
+        knowledgeGroups: groups.filter(group => group.id !== groupId),
+        knowledgeBundleCollapsed: groups.length > 1 ? current.session.knowledgeBundleCollapsed : undefined,
+      },
+      nodes: pruneOrphanHighlights(nodes.filter(node => !removed.has(node.id)), edges),
+      edges,
+      conversationRootIds: current.conversationRootIds.filter(id => !removed.has(id)),
+      ...(unpin ? { pinnedNodeId: null, pinnedRestore: null } : {}),
+      knowledgeFocusId: original?.id ?? (current.knowledgeFocusId && removed.has(current.knowledgeFocusId) ? null : current.knowledgeFocusId),
+    });
+    releaseRemovedNodes(current, removed);
+    void persistGenerationSession(current.session.id).catch(() => {});
+  },
+
+  async refineKnowledge() {
+    if (knowledgeRequest) return;
+    const current = get();
+    const model = current.activeProvider;
+    if (!model) {
+      set({ knowledgeError: '请先在设置中选择模型' });
+      return;
+    }
+    const paths = collectKnowledgePaths(current.nodes, current.edges);
+    if (!paths.length) {
+      set({ knowledgeError: '原画布中还没有可以提炼的追问' });
+      return;
+    }
+    const controller = new AbortController();
+    knowledgeRequest = controller;
+    set({ knowledgePending: true, knowledgeError: '' });
+    try {
+      const contextWindow = current.providers.find(provider => provider.id === model.providerId)?.modelContexts?.[model.modelId];
+      const draft = await requestKnowledgeRefinement(paths, model, contextWindow, controller.signal);
+      if (knowledgeRequest !== controller || get().session.id !== current.session.id) return;
+      const group = { id: crypto.randomUUID(), title: draft.title, createdAt: Date.now() };
+      const answer: ConversationNode = {
+        id: crypto.randomUUID(),
+        type: 'conversation',
+        position: positionKnowledgeAnswer(nodesAfterKnowledgeViewSwitch(get())),
+        style: { ...DEFAULT_ANSWER_SIZE },
+        data: {
+          nodeType: 'chat', role: 'assistant', content: draft.content,
+          title: draft.title, model, pending: false, error: '', createdAt: group.createdAt,
+          knowledgeGroupId: group.id, knowledgeSources: draft.sources,
+        },
+      };
+      set(state => ({
+        session: {
+          ...state.session,
+          knowledgeGroups: [...(state.session.knowledgeGroups ?? []), group],
+          knowledgeBundleCollapsed: true,
+        },
+        nodes: [...nodesAfterKnowledgeViewSwitch(state), answer],
+        pinnedNodeId: null,
+        pinnedRestore: null,
+        knowledgeFocusId: answer.id,
+      }));
+    } catch (error) {
+      if (knowledgeRequest === controller) set({ knowledgeError: errorMessage(error) });
+    } finally {
+      if (knowledgeRequest === controller) {
+        knowledgeRequest = null;
+        set({ knowledgePending: false });
+      }
+    }
+  },
+
   pinNode(id) {
     set(state => ({
       pinnedNodeId: id,
+      activeNodeId: id,
       pinnedPanelWidth: state.pinnedPanelWidth ?? Math.max(240, Math.round(window.innerWidth / 4)),
     }));
   },
@@ -452,15 +633,17 @@ export const useStore = create<ResproutStore>()((set, get) => ({
 
   addNode(center, sourceId = null, sourceHandle = null) {
     if (sourceId && !canCreateFollowupFrom(get().nodes.find(node => node.id === sourceId))) return;
+    const groupId = sourceId ? get().nodes.find(node => node.id === sourceId)?.data.knowledgeGroupId : undefined;
     const id = crypto.randomUUID();
     manualNodeCreations.add(id);
-    const placement = makeRoomForPosition({ x: center.x - 140, y: center.y - 60 }, { w: 280, h: 120 }, placementOccupants(get().nodes, get().edges, get().conversationRootIds).filter(node => node.id !== sourceId));
+    const placement = makeRoomForPosition({ x: center.x - 140, y: center.y - 60 }, { w: 280, h: 120 }, placementOccupants(get().nodes, get().edges, get().conversationRootIds, groupId, get().pinnedNodeId).filter(node => node.id !== sourceId));
     const position = placement.position;
-    animateNodeRelocations(placement.relocations);
+    const relocatedNodes = relocateNodesWithAnimation(get().nodes, placement.relocations);
     set(state => {
-      const nodeType: NodeType = sourceId ? 'question' : state.nodes.length === 0 ? 'root' : 'chat';
+      const nodeType: NodeType = sourceId ? 'question' : !state.nodes.some(node => node.data.knowledgeGroupId === groupId) ? 'root' : 'chat';
       const source = sourceId ? state.nodes.find(node => node.id === sourceId) ?? null : null;
       const data: ConversationNodeData = {
+        knowledgeGroupId: groupId,
         nodeType,
         role: 'user',
         content: '',
@@ -470,10 +653,7 @@ export const useStore = create<ResproutStore>()((set, get) => ({
         autoFocus: true,
         createdAt: Date.now(),
       };
-      const nodes: ConversationNode[] = state.nodes.map((node): ConversationNode => {
-        const relocated = placement.relocations.get(node.id) ?? placement.relocations.get(conversationThreadId(node.id));
-        return relocated ? { ...node, position: relocated } : node;
-      }).concat({ id, type: 'conversation', position, data });
+      const nodes: ConversationNode[] = relocatedNodes.concat({ id, type: 'conversation', position, data });
       const edges: ConversationEdge[] = sourceId ? [...state.edges, {
         id: crypto.randomUUID(),
         source: sourceId,
@@ -482,24 +662,26 @@ export const useStore = create<ResproutStore>()((set, get) => ({
         ...(sourceHandle ? { sourceHandle } : {}),
         data: { kind: 'derive', thinking: '', streaming: false, error: '', quote: '', anchor: null, highlightId: null },
       }] : state.edges;
-      return { nodes, edges };
+      return { nodes, edges, session: revealOriginalForCreation(state.session, groupId) };
     });
   },
 
   addMultiModelNode(center, sourceId = null, sourceHandle = null, kind: GenerationRunKind = 'answer') {
     if (sourceId && !canCreateFollowupFrom(get().nodes.find(node => node.id === sourceId))) return;
+    const groupId = sourceId ? get().nodes.find(node => node.id === sourceId)?.data.knowledgeGroupId : undefined;
     const id = crypto.randomUUID();
     manualNodeCreations.add(id);
     const defaultSize = kind === 'interactive' ? DEFAULT_MULTI_INTERACTIVE_SIZE : DEFAULT_MULTI_MODEL_SIZE;
     const size = { w: defaultSize.width, h: defaultSize.height };
-    const placement = makeRoomForPosition({ x: center.x - size.w / 2, y: center.y - size.h / 2 }, size, placementOccupants(get().nodes, get().edges, get().conversationRootIds).filter(node => node.id !== sourceId));
+    const placement = makeRoomForPosition({ x: center.x - size.w / 2, y: center.y - size.h / 2 }, size, placementOccupants(get().nodes, get().edges, get().conversationRootIds, groupId, get().pinnedNodeId).filter(node => node.id !== sourceId));
     const position = placement.position;
-    animateNodeRelocations(placement.relocations);
+    const relocatedNodes = relocateNodesWithAnimation(get().nodes, placement.relocations);
     set(state => {
       const source = sourceId ? state.nodes.find(node => node.id === sourceId) ?? null : null;
       const initialModel = source?.data.model ?? state.activeProvider;
       const models = initialModel ? [initialModel] : [];
       const data: ConversationNodeData = {
+        knowledgeGroupId: groupId,
         nodeType: 'multi',
         role: 'user',
         content: '',
@@ -510,10 +692,7 @@ export const useStore = create<ResproutStore>()((set, get) => ({
         error: '',
         createdAt: Date.now(),
       };
-      const nodes: ConversationNode[] = state.nodes.map((node): ConversationNode => {
-        const relocated = placement.relocations.get(node.id) ?? placement.relocations.get(conversationThreadId(node.id));
-        return relocated ? { ...node, position: relocated } : node;
-      }).concat({
+      const nodes: ConversationNode[] = relocatedNodes.concat({
         id,
         type: 'multi',
         position,
@@ -528,20 +707,25 @@ export const useStore = create<ResproutStore>()((set, get) => ({
         ...(sourceHandle ? { sourceHandle } : {}),
         data: { kind: 'derive', thinking: '', streaming: false, error: '', quote: '', anchor: null, highlightId: null },
       }] : state.edges;
-      return { nodes, edges };
+      return { nodes, edges, session: revealOriginalForCreation(state.session, groupId) };
     });
   },
 
   async addPdf(file, center) {
     if (!file || (file.type !== 'application/pdf' && !/\.pdf$/i.test(file.name))) throw new Error('请选择 PDF 文件');
     if (file.size > 100 * 1024 * 1024) throw new Error('PDF 文件不能超过 100 MB');
+    const { id: sessionId } = get().session;
     const id = crypto.randomUUID();
     await savePdfFile(id, file);
+    if (get().session.id !== sessionId) {
+      await deletePdfFile(id);
+      throw new Error('目标画布已不可用，请重新添加文件');
+    }
     manualNodeCreations.add(id);
     const size = { w: 600, h: 680 };
-    const placement = makeRoomForPosition({ x: center.x - size.w / 2, y: center.y - size.h / 2 }, size, placementOccupants(get().nodes, get().edges, get().conversationRootIds));
+    const placement = makeRoomForPosition({ x: center.x - size.w / 2, y: center.y - size.h / 2 }, size, placementOccupants(get().nodes, get().edges, get().conversationRootIds, undefined, get().pinnedNodeId));
     const position = placement.position;
-    animateNodeRelocations(placement.relocations);
+    const relocatedNodes = relocateNodesWithAnimation(get().nodes, placement.relocations);
     set(state => {
       const data: ConversationNodeData = {
         nodeType: 'reference',
@@ -560,10 +744,8 @@ export const useStore = create<ResproutStore>()((set, get) => ({
         highlights: [],
       };
       return {
-        nodes: state.nodes.map((node): ConversationNode => {
-          const relocated = placement.relocations.get(node.id) ?? placement.relocations.get(conversationThreadId(node.id));
-          return relocated ? { ...node, position: relocated } : node;
-        }).concat({
+        session: revealOriginalForCreation(state.session),
+        nodes: relocatedNodes.concat({
           id,
           type: 'pdf',
           position,
@@ -578,13 +760,18 @@ export const useStore = create<ResproutStore>()((set, get) => ({
   async addImage(file, center) {
     if (!file || !['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) throw new Error('只支持 PNG、JPEG、WebP 图片');
     if (file.size > 20 * 1024 * 1024) throw new Error('图片原文件不能超过 20 MB');
+    const { id: sessionId } = get().session;
     const id = crypto.randomUUID();
     await savePdfFile(id, file);
+    if (get().session.id !== sessionId) {
+      await deletePdfFile(id);
+      throw new Error('目标画布已不可用，请重新添加文件');
+    }
     manualNodeCreations.add(id);
     const size = { w: 440, h: 460 };
-    const placement = makeRoomForPosition({ x: center.x - size.w / 2, y: center.y - size.h / 2 }, size, placementOccupants(get().nodes, get().edges, get().conversationRootIds));
+    const placement = makeRoomForPosition({ x: center.x - size.w / 2, y: center.y - size.h / 2 }, size, placementOccupants(get().nodes, get().edges, get().conversationRootIds, undefined, get().pinnedNodeId));
     const position = placement.position;
-    animateNodeRelocations(placement.relocations);
+    const relocatedNodes = relocateNodesWithAnimation(get().nodes, placement.relocations);
     set(state => {
       const data: ConversationNodeData = {
         nodeType: 'reference',
@@ -602,10 +789,8 @@ export const useStore = create<ResproutStore>()((set, get) => ({
         highlights: [],
       };
       return {
-        nodes: state.nodes.map((node): ConversationNode => {
-          const relocated = placement.relocations.get(node.id) ?? placement.relocations.get(conversationThreadId(node.id));
-          return relocated ? { ...node, position: relocated } : node;
-        }).concat({
+        session: revealOriginalForCreation(state.session),
+        nodes: relocatedNodes.concat({
           id,
           type: 'image',
           position,
@@ -620,6 +805,7 @@ export const useStore = create<ResproutStore>()((set, get) => ({
   updateNodeContent(id, content) {
     set(state => ({
       nodes: state.nodes.map((node): ConversationNode => node.id === id ? { ...node, data: { ...node.data, content, prompt: null } } : node),
+      activeNodeId: id,
     }));
   },
 
@@ -652,27 +838,27 @@ export const useStore = create<ResproutStore>()((set, get) => ({
 
   createConversation(center, sourceId = null, sourceHandle = null) {
     if (sourceId && !canCreateFollowupFrom(get().nodes.find(node => node.id === sourceId))) return '';
+    const groupId = sourceId ? get().nodes.find(node => node.id === sourceId)?.data.knowledgeGroupId : undefined;
     const id = crypto.randomUUID();
     manualNodeCreations.add(id);
     const size = { w: DEFAULT_CONVERSATION_SIZE.width, h: DEFAULT_CONVERSATION_SIZE.height };
     const placement = makeRoomForPosition(
       { x: center.x - size.w / 2, y: center.y - size.h / 2 },
       size,
-      placementOccupants(get().nodes, get().edges, get().conversationRootIds).filter(node => node.id !== sourceId),
+      placementOccupants(get().nodes, get().edges, get().conversationRootIds, groupId, get().pinnedNodeId).filter(node => node.id !== sourceId),
     );
-    animateNodeRelocations(placement.relocations);
+    const relocatedNodes = relocateNodesWithAnimation(get().nodes, placement.relocations);
     set(state => ({
+      session: revealOriginalForCreation(state.session, groupId),
       conversationRootIds: [...state.conversationRootIds, id],
-      nodes: state.nodes.map((node): ConversationNode => {
-        const relocated = placement.relocations.get(node.id) ?? placement.relocations.get(conversationThreadId(node.id));
-        return relocated ? { ...node, position: relocated } : node;
-      }).concat({
+      nodes: relocatedNodes.concat({
         id,
         type: 'conversation',
         position: placement.position,
         style: { width: size.w, height: size.h },
         measured: { width: size.w, height: size.h },
         data: {
+          knowledgeGroupId: groupId,
           nodeType: 'chat', role: 'assistant', content: '', model: state.activeProvider,
           pending: false, error: '', createdAt: Date.now(), threadRootId: id,
         },
@@ -711,7 +897,7 @@ export const useStore = create<ResproutStore>()((set, get) => ({
         position: questionPosition,
         data: {
           nodeType: 'question', role: 'user', content: text, model: selectedModel,
-          pending: false, error: '', createdAt: Date.now(), threadRootId: rootId,
+          pending: false, error: '', createdAt: Date.now(), threadRootId: rootId, knowledgeGroupId: tail.data.knowledgeGroupId,
         },
       }],
       edges: [...state.edges, {
@@ -756,18 +942,20 @@ export const useStore = create<ResproutStore>()((set, get) => ({
         : { w: 300, h: 140 };
       const initialModel = source.data.model ?? state.activeProvider;
       const models = multi && initialModel ? [initialModel] : [];
-      const occupants = placementOccupants(state.nodes, state.edges, state.conversationRootIds).filter(node => node.id !== sourceId);
-      const placementSource = conversationPlacementSource(source, state.nodes, state.edges, state.conversationRootIds);
+      const occupants = placementOccupants(state.nodes, state.edges, state.conversationRootIds, source.data.knowledgeGroupId, state.pinnedNodeId).filter(node => node.id !== sourceId);
+      const placementSource = conversationPlacementSource(source, state.nodes, state.edges, state.conversationRootIds, state.pinnedNodeId);
       const placement = preferredPosition
         ? makeRoomForPosition(preferredPosition, size, occupants)
         : makeRoomForChild(placementSource, size, occupants, anchor?.y);
       const position = placement.position;
+      const relocatedNodes = relocateNodesWithAnimation(state.nodes, placement.relocations);
       const questionNode: ConversationNode = {
         id: questionId,
         type: multi ? 'multi' : 'conversation',
         position,
         ...(multi ? { style: { width: size.w, height: size.h } } : {}),
         data: {
+          knowledgeGroupId: source.data.knowledgeGroupId,
           nodeType: multi ? 'multi' : interactive ? 'interactive' : 'question',
           role: 'user',
           content: question ?? '',
@@ -782,10 +970,9 @@ export const useStore = create<ResproutStore>()((set, get) => ({
           createdAt: Date.now(),
         },
       };
-      const nodes = state.nodes
+      const nodes = relocatedNodes
         .map((node): ConversationNode => {
-          const relocated = placement.relocations.get(node.id) ?? placement.relocations.get(conversationThreadId(node.id));
-          const positioned = relocated ? { ...node, position: relocated } : node;
+          const positioned = node;
           return node.id === sourceId
             ? {
                 ...positioned,
@@ -850,7 +1037,7 @@ export const useStore = create<ResproutStore>()((set, get) => ({
     set(state => {
       const source = state.nodes.find(node => node.id === sourceId);
       if (!source) return state;
-      const sourceBounds = placementNodeBounds(conversationPlacementSource(source, state.nodes, state.edges, state.conversationRootIds));
+      const sourceBounds = placementNodeBounds(conversationPlacementSource(source, state.nodes, state.edges, state.conversationRootIds, state.pinnedNodeId));
       flowPosition = {
         x: sourceBounds.x + sourceBounds.w + NODE_HORIZONTAL_GAP + DEFAULT_INTERACTIVE_SIZE.width / 2,
         y: sourceBounds.y + (anchor?.y ?? sourceBounds.h / 2),
@@ -888,8 +1075,9 @@ export const useStore = create<ResproutStore>()((set, get) => ({
         : makeRoomForPosition({
             x: flowPosition.x - size.w / 2,
             y: flowPosition.y - size.h / 2,
-          }, size, placementOccupants(current.nodes, current.edges, current.conversationRootIds).filter(node => node.id !== sourceId));
+          }, size, placementOccupants(current.nodes, current.edges, current.conversationRootIds, source.data.knowledgeGroupId, current.pinnedNodeId).filter(node => node.id !== sourceId));
     const position = placement.position;
+    const relocatedNodes = relocateNodesWithAnimation(current.nodes, placement.relocations);
     const selectedModel = existing?.data.model ?? options.model ?? source.data.model ?? current.activeProvider;
     const existingSourceEdge = existing ? current.edges.find(edge => edge.target === existing.id) : null;
     const selectedText = String(selection?.quote || existingSourceEdge?.data?.quote || '').trim();
@@ -942,6 +1130,7 @@ export const useStore = create<ResproutStore>()((set, get) => ({
       set(state => {
         const data: ConversationNodeData = {
           nodeType: 'interactive',
+          knowledgeGroupId: source.data.knowledgeGroupId,
           role: 'interactive',
           title,
           content: '',
@@ -955,10 +1144,7 @@ export const useStore = create<ResproutStore>()((set, get) => ({
           generationDiagnostic: null,
           createdAt: Date.now(),
         };
-        const nodes: ConversationNode[] = state.nodes.map((node): ConversationNode => {
-          const relocated = placement.relocations.get(node.id) ?? placement.relocations.get(conversationThreadId(node.id));
-          return relocated ? { ...node, position: relocated } : node;
-        }).concat({
+        const nodes: ConversationNode[] = relocatedNodes.concat({
           id,
           type: 'interactive',
           position,
@@ -1284,14 +1470,14 @@ export const useStore = create<ResproutStore>()((set, get) => ({
       source,
       { w: size.width, h: size.height },
       models.length,
-      placementOccupants(current.nodes, current.edges, current.conversationRootIds),
+      placementOccupants(current.nodes, current.edges, current.conversationRootIds, source.data.knowledgeGroupId, current.pinnedNodeId),
     );
     const sessionId = current.session.id;
+    const relocatedNodes = relocateNodesWithAnimation(current.nodes, placement.relocations);
     updateGenerationSession(sessionId, state => ({
       ...state,
-      nodes: state.nodes.map((node): ConversationNode => {
-        const relocated = placement.relocations.get(node.id) ?? placement.relocations.get(conversationThreadId(node.id));
-        const positioned = relocated ? { ...node, position: relocated } : node;
+      nodes: relocatedNodes.map((node): ConversationNode => {
+        const positioned = node;
         return node.id === id
           ? { ...positioned, data: { ...positioned.data, pending: true, error: '' } }
           : positioned;
@@ -1327,7 +1513,7 @@ export const useStore = create<ResproutStore>()((set, get) => ({
     const answerSize = { w: DEFAULT_ANSWER_SIZE.width, h: DEFAULT_ANSWER_SIZE.height };
     const selectionEdge = current.edges.find(edge => edge.target === id && edge.data.kind === 'probe');
     const selectionSource = selectionEdge ? current.nodes.find(node => node.id === selectionEdge.source) : undefined;
-    const placementSource = conversationPlacementSource(selectionSource ?? source, current.nodes, current.edges, current.conversationRootIds);
+    const placementSource = conversationPlacementSource(selectionSource ?? source, current.nodes, current.edges, current.conversationRootIds, current.pinnedNodeId);
     const sourceHeight = source.measured?.height ?? numericStyleDimension(source.style?.height, selectionSource ? 140 : 120);
     const placementAnchorY = selectionSource ? source.position.y + sourceHeight / 2 - placementSource.position.y : undefined;
     const placement = options.position
@@ -1335,10 +1521,11 @@ export const useStore = create<ResproutStore>()((set, get) => ({
       : makeRoomForChild(
           placementSource,
           answerSize,
-          placementOccupants(current.nodes, current.edges, current.conversationRootIds).filter(node => node.id !== source.id),
+          placementOccupants(current.nodes, current.edges, current.conversationRootIds, source.data.knowledgeGroupId, current.pinnedNodeId).filter(node => node.id !== source.id),
           placementAnchorY,
         );
     const position = placement.position;
+    const relocatedNodes = relocateNodesWithAnimation(current.nodes, placement.relocations);
     const answerId = crypto.randomUUID();
     const edgeId = crypto.randomUUID();
     const selectedProvider = selectedModel
@@ -1350,10 +1537,9 @@ export const useStore = create<ResproutStore>()((set, get) => ({
     const context = fitMessagesToBudget(originalContext, { budget });
     const parent = parentAnswer(current.nodes, current.edges, id);
     set(state => {
-      const data: ConversationNodeData = { nodeType: 'chat', role: 'assistant', content: '', model: selectedModel, pending: true, error: '', createdAt: Date.now(), threadRootId: source.data.threadRootId };
-      const nodes: ConversationNode[] = state.nodes.map((node): ConversationNode => {
-        const relocated = placement.relocations.get(node.id) ?? placement.relocations.get(conversationThreadId(node.id));
-        const positioned = relocated ? { ...node, position: relocated } : node;
+      const data: ConversationNodeData = { nodeType: 'chat', role: 'assistant', content: '', model: selectedModel, thinkingEnabled: Boolean(selectedProvider?.modelReasoning?.[selectedModel.modelId]), pending: true, error: '', createdAt: Date.now(), threadRootId: source.data.threadRootId, knowledgeGroupId: source.data.knowledgeGroupId };
+      const nodes: ConversationNode[] = relocatedNodes.map((node): ConversationNode => {
+        const positioned = node;
         return node.id === id
           ? { ...positioned, data: { ...positioned.data, pending: true, error: '' } }
           : positioned;
@@ -1392,9 +1578,9 @@ export const useStore = create<ResproutStore>()((set, get) => ({
       if (!text && !thinking && !replace) return;
       updateGenerationSession(sessionId, state => ({
         ...state,
-        nodes: text || replace
-          ? state.nodes.map((node): ConversationNode => node.id === answerId
-            ? { ...node, data: { ...node.data, content: replace ? text : node.data.content + text } }
+        nodes: text || replace || thinking
+          ? state.nodes.map((node): ConversationNode => node.id === answerId && (text || replace || !node.data.thinkingEnabled)
+            ? { ...node, data: { ...node.data, thinkingEnabled: node.data.thinkingEnabled || Boolean(thinking), content: replace ? text : node.data.content + text } }
             : node)
           : state.nodes,
         edges: thinking
@@ -1495,20 +1681,49 @@ export const useStore = create<ResproutStore>()((set, get) => ({
 
   onNodesChange(changes) {
     const current = get();
+    const bundleId = knowledgeBundleId(current.session.id);
+    const bundleMove = changes.find(change => change.type === 'position' && change.id === bundleId);
+    const bundlePosition = bundleMove?.type === 'position' ? bundleMove.position : undefined;
+    const originalIds = new Set(current.nodes.filter(node => !node.data.knowledgeGroupId).map(node => node.id));
+    const hasOriginalMove = changes.some(change => change.type === 'position' && originalIds.has(change.id));
     const threads = buildConversationThreads(current.nodes, current.edges, current.conversationRootIds);
     changes = changes.flatMap((change): NodeChange<ConversationNode>[] => {
       if (!('id' in change)) return [change];
+      if (change.id === bundleId) {
+        if (change.type === 'select') {
+          return current.nodes.filter(node => !node.data.knowledgeGroupId)
+            .map(node => ({ id: node.id, type: 'select', selected: change.selected }));
+        }
+        return [];
+      }
       const thread = conversationThreadForNode(change.id, threads);
       if (!thread || change.id !== thread.id) return [change];
       if (change.type === 'remove') return thread.messageIds.map(id => ({ id, type: 'remove' }));
       return [{ ...change, id: thread.rootId }];
     });
+    if (bundlePosition && !hasOriginalMove && current.session.knowledgeGroups?.length && !current.pinnedNodeId) {
+      const { position } = knowledgeBundleGeometry(current.nodes, current.session.knowledgeBundleCollapsed !== false);
+      const dx = bundlePosition.x - position.x;
+      const dy = bundlePosition.y - position.y;
+      if (dx || dy) {
+        for (const node of current.nodes) {
+          if (node.data.knowledgeGroupId) continue;
+          changes.push({ id: node.id, type: 'position', position: { x: node.position.x + dx, y: node.position.y + dy } });
+        }
+      }
+    }
+    if (!changes.length) return;
     const removed = new Set<string>();
     for (const change of changes) {
       if (change.type === 'remove') removed.add(change.id);
     }
+    const movedChange = changes.findLast(change => change.type === 'position');
+    const movedId = (bundleMove as { id: string } | undefined)?.id ?? (movedChange as { id: string } | undefined)?.id;
     if (!removed.size) {
-      set(state => ({ nodes: applyNodeChanges<ConversationNode>(changes, state.nodes) }));
+      set(state => ({
+        nodes: applyNodeChanges<ConversationNode>(changes, state.nodes),
+        activeNodeId: movedId ?? state.activeNodeId,
+      }));
       return;
     }
     const nextChanges: NodeChange<ConversationNode>[] = [...changes];
@@ -1521,35 +1736,16 @@ export const useStore = create<ResproutStore>()((set, get) => ({
       removed.add(question.id);
       nextChanges.push({ id: question.id, type: 'remove' });
     }
-    if (removed.size) {
-      const sessionId = get().session.id;
-      for (const nodeId of removed) {
-        cancelGeneration(sessionId, nodeId, 'interactive');
-        cancelGeneration(sessionId, nodeId, 'answer');
-        interactiveDiagnostics.delete(`${sessionId}:${nodeId}`);
-      }
-      for (const node of get().nodes) {
-        if (!removed.has(node.id)) continue;
-        const assets = new Set([
-          node.data.role === 'reference' ? node.data.fileId : null,
-          node.data.imageAssetId,
-        ]);
-        for (const fileId of assets) {
-          if (!fileId) continue;
-          void (async () => {
-            if (!await assetReferencedByOtherSessions(fileId, sessionId)) await deletePdfFile(fileId);
-          })().catch(() => {});
-        }
-      }
-    }
     set(state => {
-      const edges = removed.size ? state.edges.filter(edge => !removed.has(edge.source) && !removed.has(edge.target)) : state.edges;
+      const edges = state.edges.filter(edge => !removed.has(edge.source) && !removed.has(edge.target));
       return {
         nodes: pruneOrphanHighlights(applyNodeChanges<ConversationNode>(nextChanges, state.nodes), edges),
         edges,
         conversationRootIds: state.conversationRootIds.filter(id => !removed.has(id)),
+        activeNodeId: movedId ?? (state.activeNodeId && removed.has(state.activeNodeId) ? null : state.activeNodeId),
       };
     });
+    releaseRemovedNodes(current, removed);
   },
 
   onEdgesChange(changes) {
@@ -1570,6 +1766,9 @@ export const useStore = create<ResproutStore>()((set, get) => ({
         target: targetThread?.rootId ?? connection.target,
       };
       if (!connection.source || !connection.target || connection.source === connection.target) return state;
+      const source = state.nodes.find(node => node.id === connection.source);
+      const target = state.nodes.find(node => node.id === connection.target);
+      if (!source || !target || source.data.knowledgeGroupId !== target.data.knowledgeGroupId) return state;
       if (state.edges.some(edge => edge.target === connection.target)) return state;
       if (reachesTarget(state.edges, connection.target, connection.source)) return state;
       const edge: ConversationEdge = {
@@ -1603,6 +1802,7 @@ export const useStore = create<ResproutStore>()((set, get) => ({
               data: {
                 ...node.data,
                 content: run.text || node.data.content,
+                thinkingEnabled: node.data.thinkingEnabled || Boolean(run.thinking),
                 pending: run.status === 'running',
                 error: run.error || '',
                 usage: run.usage ?? node.data.usage,
@@ -1623,6 +1823,17 @@ export const useStore = create<ResproutStore>()((set, get) => ({
   },
 
   loadSession(value) {
+    let knowledgeFocusId: string | null = null;
+    if (value.session.knowledgeGroups?.length && value.session.knowledgeBundleCollapsed === undefined) {
+      value = {
+        ...value,
+        nodes: positionKnowledgeResults(value.nodes, value.session.knowledgeGroups),
+        session: { ...value.session, knowledgeBundleCollapsed: true },
+      };
+      knowledgeFocusId = value.nodes.findLast(node => node.data.knowledgeSources?.length)?.id ?? null;
+    }
+    knowledgeRequest?.abort();
+    knowledgeRequest = null;
     discardedSessions.delete(value.session.id);
     sessionCache.set(value.session.id, value);
     set({
@@ -1630,6 +1841,10 @@ export const useStore = create<ResproutStore>()((set, get) => ({
       nodes: pruneOrphanHighlights(value.nodes, value.edges),
       edges: value.edges,
       conversationRootIds: value.conversationRootIds ?? [],
+      knowledgePending: false,
+      knowledgeError: '',
+      knowledgeFocusId,
+      activeNodeId: null,
       pinnedNodeId: null,
       pinnedRestore: null,
     });
@@ -1647,9 +1862,20 @@ const sessionCache = new Map<string, SessionSnapshot>();
 const discardedSessions = new Set<string>();
 
 type SessionState = Pick<ResproutStore, 'session' | 'nodes' | 'edges' | 'conversationRootIds'>;
+export type CanvasSnapshotState = SessionState & Pick<ResproutStore, 'pinnedNodeId' | 'pinnedRestore'>;
 type GenerationSessionUpdate = (state: SessionSnapshot) => SessionSnapshot;
 
-function sessionSnapshot(state: SessionState): SessionSnapshot {
+// 固定状态下的节点含停靠几何；缓存或持久化前由 App 注册的归一化函数换成普通画布快照。
+let normalizeCanvasSnapshot: ((state: CanvasSnapshotState) => SessionSnapshot) | null = null;
+
+export function setCanvasSnapshotNormalizer(normalizer: ((state: CanvasSnapshotState) => SessionSnapshot) | null): void {
+  normalizeCanvasSnapshot = normalizer;
+}
+
+function sessionSnapshot(state: CanvasSnapshotState): SessionSnapshot {
+  if (normalizeCanvasSnapshot && (state.pinnedNodeId || state.pinnedRestore)) {
+    return normalizeCanvasSnapshot(state);
+  }
   return { session: state.session, nodes: state.nodes, edges: state.edges, conversationRootIds: state.conversationRootIds };
 }
 

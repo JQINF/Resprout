@@ -13,22 +13,14 @@ import type { QuoteSelection } from './quote.tsx';
 import { buildConversationThreads, conversationThreadId } from './conversation-thread.ts';
 import { CHAIN_COLORS, chainColorIndex } from './chain-colors.ts';
 import { ModelSettingsContext } from './model-settings-context.ts';
-import { formatNodeTime } from './node-utils.ts';
+import { formatNodeTime, pendingAnswerLabel } from './node-utils.ts';
 import { useNodeScrollPosition } from './use-node-scroll-position.ts';
 import { useStore } from './store.ts';
 import type { ConversationNode, GenerationRunKind } from './session.ts';
+import { copyText } from './clipboard.ts';
 
 function closestElement(target: EventTarget | null, selector: string): Element | null {
   return target instanceof Element ? target.closest(selector) : null;
-}
-
-async function copyText(text: string): Promise<boolean> {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 type ThreadMessageProps = {
@@ -163,7 +155,7 @@ function ThreadMessage({ message, root, scrollTick, clipRef, getNodeEl }: Thread
       <div ref={contentRef} className="thread-assistant-content nodrag nowheel" onMouseUp={handleContentMouseUp}>
         {data.content ? <MarkdownContent content={data.content} fitMath /> : data.pending ? (
           <div className="thinking-placeholder" role="status" aria-live="polite">
-            <span className="thinking-status">正在生成回答…</span>
+            <span className="thinking-status">{pendingAnswerLabel(data.thinkingEnabled)}</span>
           </div>
         ) : ''}
         {(data.highlights ?? []).map(highlight => {

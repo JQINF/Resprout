@@ -52,6 +52,18 @@ export function contextBudgetFor(purpose: string, contextWindow?: number | null)
   return Math.max(512, Math.floor(window * 0.65));
 }
 
+export function knowledgeRefinementBudget(contextWindow?: number): { input: number; output: number } {
+  const window = contextWindow && Number.isFinite(contextWindow) && contextWindow > 0 ? Math.floor(contextWindow) : 36_000;
+  const output = Math.max(1, Math.min(4096, Math.floor(window / 4)));
+  // Reserve room for the provider's message envelope, system prompt and response schema.
+  const input = Math.max(0, Math.min(Math.floor(window * 0.65), window - output - 512));
+  return { input, output };
+}
+
+export function estimateKnowledgeRequestTokens(content: string): number {
+  return Math.ceil(estimateTextTokens(content) * 1.1) + 4;
+}
+
 const sourceContexts = new WeakMap<readonly LooseMessage[], readonly PromptMessage[]>();
 
 export function originalContextMessages(messages: readonly PromptMessage[]): PromptMessage[];
@@ -101,7 +113,7 @@ function takeTokens(text: string, maximum: number, fromEnd = false): string {
   return fromEnd ? [...result].reverse().join('') : result;
 }
 
-function abbreviateToTokens(value: unknown, maximum: number): string {
+export function abbreviateToTokens(value: unknown, maximum: number): string {
   const text = String(value ?? '');
   const limit = Math.max(0, Math.floor(maximum));
   if (estimateTextTokens(text) <= limit) return text;
@@ -114,6 +126,31 @@ function abbreviateToTokens(value: unknown, maximum: number): string {
   const tail = takeTokens(text, available - Math.floor(available * 0.6), true);
   const result = `${head}${marker}${tail}`;
   return estimateTextTokens(result) <= limit ? result : takeTokens(text, limit);
+}
+
+export function splitTextToTokens(value: unknown, maximum: number): string[] {
+  const text = String(value ?? '');
+  if (!text) return [];
+  const limit = Math.max(1, Math.floor(maximum));
+  const segments: string[] = [];
+  let rest = text;
+  while (rest) {
+    let tokens = 0;
+    let length = 0;
+    let boundary = 0;
+    for (const character of rest) {
+      const weight = characterWeight(character);
+      if (tokens + weight > limit) break;
+      tokens += weight;
+      length += character.length;
+      if (/[\n。！？；.!?;]/.test(character)) boundary = length;
+    }
+    if (length === 0) throw new Error('无法按给定 token 预算拆分文本');
+    if (length < rest.length && boundary > 0 && boundary * 2 >= length) length = boundary;
+    segments.push(rest.slice(0, length));
+    rest = rest.slice(length);
+  }
+  return segments;
 }
 
 function totalTokensOf(items: readonly PromptMessage[]): number {

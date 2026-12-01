@@ -80,6 +80,7 @@ export interface AnswerUsage {
 }
 
 export interface StreamAnswerOptions {
+  purpose?: string;
   quickAction?: boolean;
   webSearch?: boolean;
   structuredOutput?: boolean;
@@ -90,7 +91,6 @@ export interface StreamAnswerOptions {
 
 export interface ChatRequestOptions extends StreamAnswerOptions {
   runId?: string;
-  purpose?: string;
   sessionId?: string;
   requestId?: string;
   durable?: boolean;
@@ -202,9 +202,10 @@ export async function streamAnswer({
   options = {},
   onEvent = () => {},
 }: StreamAnswerInput): Promise<StreamAnswerResult> {
-  const search = searchContext(options.webSearch === true);
+  const refiningKnowledge = options.purpose === 'knowledge-refinement';
+  const search = refiningKnowledge ? null : searchContext(options.webSearch === true);
   // 联网搜索、链接或明确查阅意图都可使用本地 fetch_page，不依赖 DeepSeek。
-  const wantFetch = Boolean(search) || messagesNeedFetch(context.messages);
+  const wantFetch = !refiningKnowledge && (Boolean(search) || messagesNeedFetch(context.messages));
   const tools = [...(search ? WEB_SEARCH_TOOLS : []), ...(wantFetch ? FETCH_TOOLS : [])];
   const toolPrompt = search
     ? SEARCH_SYSTEM_PROMPT
@@ -223,7 +224,7 @@ export async function streamAnswer({
     if (contextTokens > contextWindowFor(provider, modelId) * 0.7) {
       throw new Error('工具材料已达到模型上下文安全上限，无法继续读取。请缩小问题范围，或指定最需要查看的资料。');
     }
-    const systemPrompt = [context.systemPrompt, ANSWER_SYSTEM_PROMPT, toolPrompt]
+    const systemPrompt = [context.systemPrompt, refiningKnowledge ? '只依据输入资料，返回指定结构的 JSON。' : ANSWER_SYSTEM_PROMPT, toolPrompt]
       .filter((part): part is string => Boolean(part))
       .join('\n\n');
     const roundContext: Context = { ...context, messages, ...(tools.length ? { tools } : {}), systemPrompt };

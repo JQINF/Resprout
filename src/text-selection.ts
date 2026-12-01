@@ -29,7 +29,7 @@ function isTextNode(node: Node | null): node is Text {
 function createTextWalker(root: Node): TreeWalker {
   return document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
     acceptNode(node: Node): number {
-      return node.parentElement?.closest('.katex-mathml, script, style')
+      return node.parentElement?.closest('.katex-mathml, .knowledge-sources, .knowledge-source-overview, script, style')
         ? NodeFilter.FILTER_REJECT
         : NodeFilter.FILTER_ACCEPT;
     },

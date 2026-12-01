@@ -1,7 +1,7 @@
 import type { XYPosition } from '@xyflow/react';
 import { DEFAULT_ANSWER_SIZE, DEFAULT_INTERACTIVE_SIZE, DEFAULT_MULTI_INTERACTIVE_SIZE, DEFAULT_MULTI_MODEL_SIZE, NODE_HORIZONTAL_GAP, NODE_VERTICAL_GAP, multiModelGenerationKind } from './session.ts';
 import type { ConversationEdge, ConversationNode } from './session.ts';
-import { styleDimension } from './node-utils.ts';
+import { placementNodeDimensions } from './node-placement.ts';
 
 type NodeMetrics = { width: number; height: number };
 type SubtreeMetrics = { height: number; childrenHeight: number };
@@ -58,9 +58,10 @@ export function tidyLayout<T extends ConversationNode>(nodes: T[], edges: Conver
   for (const node of nodes) {
     const fallbackWidth = node.data.role === 'interactive' ? DEFAULT_INTERACTIVE_SIZE.width : node.data.role === 'assistant' ? DEFAULT_ANSWER_SIZE.width : node.data.nodeType === 'multi' ? DEFAULT_MULTI_MODEL_SIZE.width : 300;
     const fallbackHeight = node.data.role === 'interactive' ? DEFAULT_INTERACTIVE_SIZE.height : node.data.role === 'assistant' ? DEFAULT_ANSWER_SIZE.height : node.data.nodeType === 'multi' ? (multiModelGenerationKind(node.data) === 'interactive' ? DEFAULT_MULTI_INTERACTIVE_SIZE.height : DEFAULT_MULTI_MODEL_SIZE.height) : 140;
+    const size = placementNodeDimensions(node, { width: fallbackWidth, height: fallbackHeight });
     metrics.set(node.id, {
-      width: Math.max(120, Math.round(node.measured?.width ?? styleDimension(node.style?.width) ?? fallbackWidth)),
-      height: Math.max(60, Math.round(node.measured?.height ?? styleDimension(node.style?.height) ?? fallbackHeight)),
+      width: Math.max(120, Math.round(size.width)),
+      height: Math.max(60, Math.round(size.height)),
     });
   }
   const gapX = NODE_HORIZONTAL_GAP;

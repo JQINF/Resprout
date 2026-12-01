@@ -36,6 +36,9 @@ import { deepseekModels } from './model-stream.ts';
 import { closeDurable, durableChat, reconcileRuns } from './durable-run.ts';
 import { acceptEmbeddedPreviewResult, clearEmbeddedPreviewRequests } from './embedded-preview.ts';
 import { hasValidApiToken, isAllowedLocalHost, isAllowedLocalOrigin, isApplicationJson } from './local-api-security.ts';
+import { modelContextsForProvider } from './model-contexts.ts';
+import { modelCatalogForProvider } from './model-catalog.ts';
+import { estimateKnowledgeRequestTokens, knowledgeRefinementBudget } from '../src/context-budget.ts';
 
 type SearchAccessInput = Required<SaveSearchAccessInput>;
 
@@ -215,6 +218,15 @@ function readProviderSaveInput(value: unknown): SaveProviderInput {
     }
     input.modelInputs = modelInputs;
   }
+  if (record.modelReasoning !== undefined) {
+    const modelReasoning: Record<string, string> = {};
+    if (isRecord(record.modelReasoning)) {
+      for (const [key, raw] of Object.entries(record.modelReasoning)) {
+        if (typeof raw === 'string') modelReasoning[key] = raw;
+      }
+    }
+    input.modelReasoning = modelReasoning;
+  }
   return input;
 }
 
@@ -324,6 +336,15 @@ async function handleChat(request: IncomingMessage, response: ServerResponse): P
   };
   const controller = new AbortController();
   const options = readChatOptions(input.options);
+  const refinementBudget = options.purpose === 'knowledge-refinement'
+    ? knowledgeRefinementBudget(modelContextsForProvider(selected.provider)[modelId])
+    : undefined;
+  if (refinementBudget && (messages.length !== 1 || messages[0]?.role !== 'user'
+    || typeof messages[0].content !== 'string'
+    || estimateKnowledgeRequestTokens(messages[0].content) > refinementBudget.input)) {
+    writeJson(response, 400, { error: '提炼请求超出模型的文本输入预算' });
+    return;
+  }
   const webSearch = options.webSearch === true;
   if (webSearch && !searchContext(true)) {
     writeJson(response, 400, { error: searchGuidance() });
@@ -395,7 +416,7 @@ async function handleChat(request: IncomingMessage, response: ServerResponse): P
     response.end();
     return;
   }
-  const maxTokens = options.purpose === 'route' ? 512 : interactive ? 32768 : 4096;
+  const maxTokens = refinementBudget?.output ?? (options.purpose === 'route' ? 512 : interactive ? 32768 : 4096);
   try {
     const result = await streamAnswer({
       provider: selected.provider,
@@ -530,6 +551,10 @@ const server = createServer(async (request, response) => {
       }
       const inputs = await detectModelInputs(selected.provider, selected.modelId);
       writeJson(response, 200, { supported: inputs.includes('image'), inputs });
+    } else if (request.method === 'POST' && url.pathname === '/api/providers/catalog') {
+      const input = await readJson(request);
+      const kind = isRecord(input) && input.kind === 'deepseek' ? 'deepseek' : 'openai';
+      writeJson(response, 200, modelCatalogForProvider({ kind }));
     } else if (request.method === 'POST' && url.pathname === '/api/providers/models') {
       await handleModelDiscovery(request, response);
     } else if (request.method === 'POST' && url.pathname === '/api/providers') {

@@ -1,4 +1,6 @@
 import type { XYPosition } from '@xyflow/react';
+import { applyNodeRelocations } from './node-placement.ts';
+import type { IdentifiedPlacementNode } from './node-placement.ts';
 
 const relocationAnimations = new WeakMap<HTMLElement, Animation>();
 
@@ -28,4 +30,14 @@ export function animateNodeRelocations(relocations: ReadonlyMap<string, XYPositi
       }, { once: true });
     }
   });
+}
+
+
+export function relocateNodesWithAnimation<T extends IdentifiedPlacementNode>(
+  nodes: readonly T[],
+  relocations: ReadonlyMap<string, XYPosition>,
+  options: { animate?: boolean } = {},
+): T[] {
+  if (options.animate !== false) animateNodeRelocations(relocations);
+  return applyNodeRelocations(nodes, relocations);
 }

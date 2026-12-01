@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { kimiCodeCredentialIssue } from '../sidecar/provider-compatibility.ts';
-import { discoverProviderModels } from './api.ts';
+import { discoverProviderModels, getProviderModelCatalog } from './api.ts';
 import Select from './Select.tsx';
-import type { ProviderModelDiscovery } from './api.ts';
+import type { ProviderModelCatalog, ProviderModelDiscovery } from './api.ts';
+import { formatModelContext, modelReasoningLabels } from './model-config.ts';
+import type { ModelReasoning, ModelReasoningLevel } from './model-config.ts';
 import type { ModelInput, ModelSelection } from './session.ts';
 import { useStore } from './store.ts';
 import type { ProviderInfo, ProviderKind } from './store.ts';
@@ -152,6 +154,7 @@ function definedModelInputs(value: Partial<Record<string, ModelInput[]>> | undef
 }
 
 function ProviderForm({ provider, onBack }: ProviderFormProps) {
+  const initialModelIds = provider?.modelIds ?? deepseekPreset.modelIds;
   const saveProvider = useStore(state => state.saveProvider);
   const deleteProvider = useStore(state => state.deleteProvider);
   const [form, setForm] = useState<ProviderFormState>(() => provider ? {
@@ -166,11 +169,15 @@ function ProviderForm({ provider, onBack }: ProviderFormProps) {
     baseUrl: deepseekPreset.baseUrl,
     apiKey: '',
   });
-  const [modelText, setModelText] = useState(() => (provider?.modelIds ?? deepseekPreset.modelIds).join(', '));
+  const [modelIds, setModelIds] = useState<string[]>(initialModelIds);
+  const [listedModelIds, setListedModelIds] = useState<string[]>(initialModelIds);
+  const [manualModelId, setManualModelId] = useState('');
   const [modelContexts, setModelContexts] = useState<Record<string, number>>(() => ({ ...(provider?.modelContexts ?? {}) }));
   const [modelInputs, setModelInputs] = useState<Record<string, ModelInput[]>>(() => ({ ...(provider?.modelInputs ?? {}) }));
-  const modelIds = modelIdsFromText(modelText);
+  const [modelReasoning, setModelReasoning] = useState<ModelReasoning>(() => ({ ...(provider?.modelReasoning ?? {}) }));
+  const [modelCatalog, setModelCatalog] = useState<ProviderModelCatalog>(provider?.modelMetadata ?? {});
   const [availableModels, setAvailableModels] = useState<string[]>([]);
+  const shownModelIds = [...new Set([...listedModelIds, ...availableModels])];
   const [discovering, setDiscovering] = useState(false);
   const [discoveryNotice, setDiscoveryNotice] = useState('');
   const [showKey, setShowKey] = useState(false);
@@ -181,6 +188,18 @@ function ProviderForm({ provider, onBack }: ProviderFormProps) {
   const kimiCredentialIssue = kimiCodeCredentialIssue(form);
   const kimiCodePreset = presets.find(preset => preset.id === 'kimi-code');
 
+  useEffect(() => {
+    let current = true;
+    const fallback = form.kind === provider?.kind ? provider.modelMetadata ?? {} : {};
+    setModelCatalog(fallback);
+    getProviderModelCatalog(form.kind).then(catalog => {
+      if (current) setModelCatalog(catalog);
+    }).catch(() => {
+      if (current) setModelCatalog(fallback);
+    });
+    return () => { current = false; };
+  }, [form.kind, provider]);
+
   function update(field: 'name' | 'baseUrl' | 'apiKey', value: string) {
     setForm(current => {
       if (field === 'name') return { ...current, name: value };
@@ -189,6 +208,7 @@ function ProviderForm({ provider, onBack }: ProviderFormProps) {
     });
     if (field === 'baseUrl' || field === 'apiKey') {
       setAvailableModels([]);
+      setListedModelIds(modelIds);
       if (field === 'baseUrl') setModelContexts({});
       if (field === 'baseUrl') setModelInputs({});
       setDiscoveryNotice('');
@@ -203,17 +223,39 @@ function ProviderForm({ provider, onBack }: ProviderFormProps) {
       baseUrl: preset.baseUrl,
       apiKey: current.apiKey,
     }));
-    setModelText(preset.modelIds.join(', '));
+    setModelIds(preset.modelIds);
+    setListedModelIds(preset.modelIds);
+    setManualModelId('');
     setModelContexts({});
     setModelInputs({});
+    setModelReasoning({});
     setAvailableModels([]);
     setDiscoveryNotice('');
     setError('');
   }
 
   function toggleModel(id: string) {
-    const next = modelIds.includes(id) ? modelIds.filter(modelId => modelId !== id) : [...modelIds, id];
-    setModelText(next.join(', '));
+    setListedModelIds(current => current.includes(id) ? current : [...current, id]);
+    setModelIds(current => current.includes(id) ? current.filter(modelId => modelId !== id) : [...current, id]);
+    setError('');
+  }
+
+  function addModel() {
+    const added = modelIdsFromText(manualModelId);
+    if (!added.length) return;
+    setListedModelIds(current => [...new Set([...current, ...added])]);
+    setModelIds(current => [...new Set([...current, ...added])]);
+    setManualModelId('');
+    setError('');
+  }
+
+  function changeModelReasoning(id: string, value: string) {
+    setModelReasoning(current => {
+      const next = { ...current };
+      if (value === 'off') delete next[id];
+      else next[id] = value as ModelReasoningLevel;
+      return next;
+    });
   }
 
   async function discover() {
@@ -236,8 +278,7 @@ function ProviderForm({ provider, onBack }: ProviderFormProps) {
         setDiscoveryNotice(`API 已响应，但没有返回当前支持的对话模型。${result.notice ? ` ${result.notice}。` : ' 可继续手动输入模型 ID。'}`);
         return;
       }
-      const retained = modelIds.filter(id => result.models.includes(id));
-      setModelText((retained.length ? retained : result.models.slice(0, 1)).join(', '));
+      setModelIds(current => current.length ? current : result.models.slice(0, 1));
       const contextCount = Object.keys(contexts).length;
       setDiscoveryNotice(`已获取 ${result.models.length} 个可用模型，请选择需要使用的模型。${contextCount ? ` 已读取 ${contextCount} 个模型的上下文窗口。` : ''}${result.notice ? ` ${result.notice}。` : ''}`);
     } catch (cause) {
@@ -250,11 +291,12 @@ function ProviderForm({ provider, onBack }: ProviderFormProps) {
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!modelIds.length) {
-      setError('请至少选择或输入一个模型 ID');
+      setError('请至少启用或添加一个模型 ID');
       return;
     }
     setSaving(true);
     setError('');
+    const enabled = new Set(modelIds);
     try {
       await saveProvider({
         id: form.id,
@@ -262,8 +304,9 @@ function ProviderForm({ provider, onBack }: ProviderFormProps) {
         kind: form.kind,
         baseUrl: form.baseUrl,
         modelIds,
-        modelContexts,
-        modelInputs,
+        modelContexts: Object.fromEntries(Object.entries(modelContexts).filter(([id]) => enabled.has(id))),
+        modelInputs: Object.fromEntries(Object.entries(modelInputs).filter(([id]) => enabled.has(id))),
+        modelReasoning: Object.fromEntries(Object.entries(modelReasoning).filter(([id]) => enabled.has(id))),
         apiKey: form.apiKey,
         activate: true,
       });
@@ -287,7 +330,7 @@ function ProviderForm({ provider, onBack }: ProviderFormProps) {
   }
 
   return (
-    <form className="provider-form" onSubmit={submit}>
+    <form className="provider-form" onSubmit={submit} autoComplete="off">
       <div className="settings-titlebar">
         <button type="button" className="icon-button" aria-label="返回供应商列表" onClick={onBack}>←</button>
         <h2>{provider ? '编辑供应商' : '添加供应商'}</h2>
@@ -309,12 +352,18 @@ function ProviderForm({ provider, onBack }: ProviderFormProps) {
         <span className="key-input">
           <input
             ref={keyInputRef}
+            name="provider-api-key"
             type={showKey ? 'text' : 'password'}
             required={!provider}
             placeholder={hasStoredKey ? '••••••••••••••••••••' : provider ? '留空则保留现有 Key' : 'sk-...'}
             value={form.apiKey}
             onChange={event => update('apiKey', event.target.value)}
-            autoComplete="off"
+            autoComplete="new-password"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            data-1p-ignore
+            data-lpignore="true"
           />
           <button
             type="button"
@@ -342,39 +391,99 @@ function ProviderForm({ provider, onBack }: ProviderFormProps) {
             onClick={discover}
           >{discovering ? '正在检查…' : '检查并获取模型'}</button>
         </div>
-        {availableModels.length > 0 && (
-          <>
-            <div className="model-selection-toolbar">
-              <span>已选 {modelIds.length} / {availableModels.length}</span>
-              <div>
-                <button type="button" onClick={() => setModelText(availableModels.join(', '))}>全选</button>
-                <button type="button" onClick={() => setModelText('')}>清空</button>
-              </div>
-            </div>
-            <div className="model-options" role="group" aria-label="API 返回的可用模型">
-              {availableModels.map(id => (
-                <label className={modelIds.includes(id) ? 'model-option selected' : 'model-option'} key={id}>
-                  <input type="checkbox" checked={modelIds.includes(id)} onChange={() => toggleModel(id)} />
-                  <span>{id}</span>
-                </label>
-              ))}
-            </div>
-          </>
-        )}
-        {discoveryNotice && <p className="field-help">{discoveryNotice}</p>}
+        {discoveryNotice && <p className="field-help" role="status">{discoveryNotice}</p>}
       </div>
-      <label className="model-id-field">
-        <span className="field-label-row">模型 ID<small>已选 {modelIds.length} 个，可手动编辑</small></span>
-        <textarea
-          required
-          rows={availableModels.length ? 2 : 3}
-          value={modelText}
-          onChange={event => setModelText(event.target.value)}
-          placeholder="多个模型使用逗号或换行分隔"
-        />
-      </label>
-      <p className="field-help">保存后会自动切换到该供应商的第一个模型，之后可在列表顶部切换。</p>
-      {error && <div className="settings-error">{error}</div>}
+      <div className="model-id-field">
+        <div className="field-label-row">
+          <span className="model-list-title">模型 ID</span>
+          <small>已启用 {modelIds.length} / {shownModelIds.length}</small>
+        </div>
+        <div className="model-selection-toolbar">
+          <span>只保存已启用的模型</span>
+          <div>
+            <button type="button" disabled={!shownModelIds.length} onClick={() => { setModelIds(shownModelIds); setError(''); }}>全部启用</button>
+            <button type="button" disabled={!modelIds.length} onClick={() => setModelIds([])}>全部停用</button>
+          </div>
+        </div>
+        {shownModelIds.length > 0 && <div className="model-options-header" aria-hidden="true"><span>模型名称 / ID</span><span>思考强度</span><span>上下文长度</span><span>启用</span></div>}
+        <div className="model-options" role="group" aria-label="模型 ID 列表">
+          {shownModelIds.map(id => {
+            const enabled = modelIds.includes(id);
+            const info = modelCatalog[id];
+            const contextWindow = modelContexts[id] ?? info?.contextWindow;
+            const thinkingLevels = info?.thinkingLevels;
+            const configuredLevel = modelReasoning[id];
+            const selectedLevel = configuredLevel && thinkingLevels?.includes(configuredLevel) ? configuredLevel : 'off';
+            return (
+              <div className={enabled ? 'model-option selected' : 'model-option'} data-model-id={id} key={id}>
+                <div className="model-option-name">
+                  <strong>{info?.name ?? id}</strong>
+                  {info?.name && <small>{id}</small>}
+                </div>
+                <div className="model-option-thinking">
+                  <span className="model-property-label">思考强度</span>
+                  {thinkingLevels?.length ? (
+                    <select
+                      className="model-reasoning-select"
+                      aria-label={`${id} 思考强度`}
+                      name={`model-reasoning-${id}`}
+                      value={selectedLevel}
+                      onChange={event => changeModelReasoning(id, event.target.value)}
+                    >
+                      <option value="off">关闭</option>
+                      {thinkingLevels.map(level => <option value={level} key={level}>{modelReasoningLabels[level]}</option>)}
+                    </select>
+                  ) : <span className="model-unavailable">未知</span>}
+                </div>
+                <div className="model-option-context" title={contextWindow === undefined ? '供应商未提供上下文长度' : `${contextWindow} tokens`}>
+                  <span className="model-property-label">上下文长度</span>
+                  <span>{formatModelContext(contextWindow)}</span>
+                </div>
+                <label className="model-toggle">
+                  <input
+                    type="checkbox"
+                    role="switch"
+                    name={`model-enabled-${id}`}
+                    checked={enabled}
+                    aria-label={`启用 ${id}`}
+                    onChange={() => toggleModel(id)}
+                  />
+                  <span className="model-switch-track" aria-hidden="true"><span /></span>
+                </label>
+              </div>
+            );
+          })}
+          {!shownModelIds.length && <div className="model-list-empty">尚未添加模型，请从 API 获取或在下方手动添加。</div>}
+        </div>
+        <div className="manual-model-field">
+          <label htmlFor="manual-model-id">手动添加模型 ID</label>
+          <div className="manual-model-input">
+            <input
+              id="manual-model-id"
+              name="manual-model-id"
+              type="text"
+              value={manualModelId}
+              onChange={event => setManualModelId(event.target.value)}
+              onKeyDown={event => {
+                if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
+                event.preventDefault();
+                addModel();
+              }}
+              placeholder="例如 deepseek-flash，多个用逗号分隔"
+              autoComplete="off"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              enterKeyHint="done"
+              data-1p-ignore
+              data-lpignore="true"
+            />
+            <button type="button" disabled={!manualModelId.trim()} onClick={addModel}>添加</button>
+          </div>
+        </div>
+      </div>
+      <p className="field-help">保存后会自动切换到该供应商的第一个启用模型。思考强度仅提供当前已支持的档位，默认关闭。</p>
+      {error && <div className="settings-error" role="alert">{error}</div>}
       <div className="settings-actions">
         {provider && !provider.environment && <button type="button" className="danger-button" onClick={remove}>删除</button>}
         <span />

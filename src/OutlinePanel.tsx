@@ -1,3 +1,4 @@
+import { pendingAnswerLabel } from './node-utils.ts';
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { CSSProperties, KeyboardEvent, RefObject } from 'react';
 import { createPortal } from 'react-dom';
@@ -76,7 +77,7 @@ function OutlineTreeNode({ item, depth, collapsedNodes, onToggleNode, onJump }: 
   const answerPreview = answerData && plainPreview(answerData.content).slice(0, 400);
   const answerSource = answerData && (answerPreview
     ? answerData.content
-    : answerData.error ? '回答失败' : answerData.pending ? '正在回答…' : '暂无回答内容');
+    : answerData.error ? '回答失败' : answerData.pending ? pendingAnswerLabel(answerData.thinkingEnabled) : '暂无回答内容');
   const hasChildren = children.length > 0;
   const isCollapsed = collapsedNodes.has(item.id);
   return (

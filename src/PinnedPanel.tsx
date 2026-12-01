@@ -12,33 +12,10 @@ import type { QuoteSelection } from './quote.tsx';
 import { CHAIN_COLORS, chainColorIndex } from './chain-colors.ts';
 import { canCreateFollowupFrom } from './session.ts';
 import type { GenerationRunKind } from './session.ts';
-import { formatNodeTime } from './node-utils.ts';
+import { formatNodeTime, pendingAnswerLabel } from './node-utils.ts';
 import { useNodeScrollPosition } from './use-node-scroll-position.ts';
 import { useStore } from './store.ts';
-
-async function copyText(text: string): Promise<boolean> {
-  try {
-    await Promise.race([
-      navigator.clipboard.writeText(text),
-      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('clipboard timeout')), 800)),
-    ]);
-    return true;
-  } catch {
-    try {
-      const helper = document.createElement('textarea');
-      helper.value = text;
-      helper.style.position = 'fixed';
-      helper.style.opacity = '0';
-      document.body.appendChild(helper);
-      helper.select();
-      const copied = document.execCommand('copy');
-      helper.remove();
-      return copied;
-    } catch {
-      return false;
-    }
-  }
-}
+import { copyText } from './clipboard.ts';
 
 // 面板右缘的输出点：把 mousedown 转发给停靠节点隐藏的 source handle，
 // 让 React Flow 原生完成拖线、松手弹追问菜单的整套交互。
@@ -65,6 +42,7 @@ export default function PinnedPanel() {
   const conversationRootIds = useStore(state => state.conversationRootIds);
   const setPinnedPanelWidth = useStore(state => state.setPinnedPanelWidth);
   const unpinNode = useStore(state => state.unpinNode);
+  const active = useStore(state => state.activeNodeId === pinnedNodeId);
   const askFromSelection = useStore(state => state.askFromSelection);
   const generateInteractiveFromSelection = useStore(state => state.generateInteractiveFromSelection);
   const addMultiModelFromSelection = useStore(state => state.addMultiModelFromSelection);
@@ -208,7 +186,7 @@ export default function PinnedPanel() {
   ] ?? null;
 
   return (
-    <aside ref={panelRef} className="pinned-panel" style={{ width }} aria-label="已固定的卡片">
+    <aside ref={panelRef} data-node-id={node.id} className={`pinned-panel${active ? ' is-active' : ''}`} style={{ width }} aria-label="已固定的卡片">
       {!isThread && <header className="pinned-panel-head">
         <span className="node-kind">{kindLabel}</span>
         <NodePinButton pinned title="取消固定" onToggle={unpinNode} />
@@ -223,9 +201,9 @@ export default function PinnedPanel() {
         ) : (
           <>
             <div ref={contentRef} className="pinned-answer-scroll nodrag nowheel" onMouseUp={handleContentMouseUp}>
-              {data.content ? <MarkdownContent content={data.content} fitMath /> : data.pending ? (
+              {data.content ? <MarkdownContent content={data.content} fitMath knowledgeSources={data.knowledgeSources} /> : data.pending ? (
                 <div className="thinking-placeholder" role="status" aria-live="polite">
-                  <span className="thinking-status">正在生成回答…</span>
+                  <span className="thinking-status">{pendingAnswerLabel(data.thinkingEnabled)}</span>
                 </div>
               ) : (
                 <span className="pinned-empty">暂无内容</span>

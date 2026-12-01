@@ -1,13 +1,13 @@
 import { createModels, createProvider, envApiKeyAuth } from '@earendil-works/pi-ai';
-import type { AssistantMessageEventStream, Context, CredentialStore, Model, MutableModels, StreamOptions } from '@earendil-works/pi-ai';
+import type { AssistantMessageEventStream, Context, CredentialStore, Model, MutableModels, StreamOptions, ThinkingLevel } from '@earendil-works/pi-ai';
+import { supportedModelReasoning } from './model-catalog.ts';
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
 import { deepseekProvider } from '@earendil-works/pi-ai/providers/deepseek';
 import { providerModelInputs } from './provider-store.ts';
 import type { ProviderConfig } from './provider-store.ts';
 import { QUICK_ACTION_RESPONSE_RULES } from '../src/quick-actions.ts';
 
-export const deepseekModels: MutableModels = createModels();
-deepseekModels.setProvider(deepseekProvider());
+export { deepseekModels } from './model-catalog.ts';
 
 export const QUICK_ACTION_SYSTEM_PROMPT = QUICK_ACTION_RESPONSE_RULES;
 
@@ -17,6 +17,10 @@ export interface ModelStreamOptions {
   schema?: unknown;
   schemaName?: string;
   temperature?: number;
+}
+
+export interface ProviderCredentialRef {
+  value: string;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -43,20 +47,20 @@ function generationPayload(provider: ProviderConfig, payload: unknown, options: 
   return undefined;
 }
 
-function credentialStoreFor(provider: ProviderConfig): CredentialStore {
+function credentialStoreFor(provider: ProviderConfig, credentialRef: ProviderCredentialRef = { value: provider.apiKey }): CredentialStore {
   const providerId = provider.kind === 'deepseek' ? 'deepseek' : provider.id;
-  const credential = { type: 'api_key' as const, key: provider.apiKey };
+  const credential = () => ({ type: 'api_key' as const, key: credentialRef.value });
   return {
-    read: async id => id === providerId ? credential : undefined,
+    read: async id => id === providerId ? credential() : undefined,
     list: async () => [{ providerId, type: 'api_key' as const }],
-    modify: async (id, change) => change(id === providerId ? credential : undefined),
+    modify: async (id, change) => change(id === providerId ? credential() : undefined),
     delete: async () => {},
   };
 }
 
-export function createProviderModels(provider: ProviderConfig, modelId: string): MutableModels {
+export function createProviderModels(provider: ProviderConfig, modelId: string, credentialRef?: ProviderCredentialRef): MutableModels {
   if (provider.kind === 'deepseek') {
-    const models = createModels({ credentials: credentialStoreFor(provider) });
+    const models = createModels({ credentials: credentialStoreFor(provider, credentialRef) });
     models.setProvider(deepseekProvider());
     return models;
   }
@@ -82,7 +86,7 @@ export function createProviderModels(provider: ProviderConfig, modelId: string):
     models: modelList,
     api: openAICompletionsApi(),
   });
-  const models = createModels({ credentials: credentialStoreFor(provider) });
+  const models = createModels({ credentials: credentialStoreFor(provider, credentialRef) });
   models.setProvider(customProvider);
   return models;
 }
@@ -108,11 +112,13 @@ export function modelStream(
       .join('\n\n');
     requestContext = { ...requestContext, systemPrompt };
   }
-  const streamOptions: StreamOptions = {
+  const streamOptions: StreamOptions & { reasoningEffort?: ThinkingLevel } = {
     signal,
     maxTokens,
     onPayload: payload => generationPayload(provider, payload, options),
   };
+  const reasoningEffort = supportedModelReasoning(provider, modelId, provider.modelReasoning?.[modelId]);
+  if (reasoningEffort) streamOptions.reasoningEffort = reasoningEffort;
   if (Number.isFinite(options.temperature)) streamOptions.temperature = options.temperature;
   const models = createProviderModels(provider, modelId);
   if (provider.kind === 'deepseek') {

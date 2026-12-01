@@ -1,7 +1,9 @@
 import type { DurableContextPlan } from './chat-context.ts';
 import { readEmbeddedPreviewRequest } from './embedded-preview-protocol.ts';
 import type { EmbeddedPreviewRequest, EmbeddedPreviewResult } from './embedded-preview-protocol.ts';
+import type { ModelReasoning, ProviderModelCatalog } from './model-config.ts';
 
+export type { ModelReasoning, ModelReasoningLevel, ProviderModelCatalog, ProviderModelInfo } from './model-config.ts';
 export type ProviderKind = 'deepseek' | 'openai';
 export type ModelInput = 'text' | 'image';
 export type ModelContexts = Record<string, number>;
@@ -16,6 +18,8 @@ export interface PublicProvider {
   modelIds: string[];
   modelContexts: ModelContexts;
   modelInputs: ModelInputs;
+  modelReasoning?: ModelReasoning;
+  modelMetadata?: ProviderModelCatalog;
   modelInputStatus?: ModelInputStatus;
   hasApiKey: boolean;
   environment: boolean;
@@ -60,6 +64,7 @@ export interface SaveProviderInput {
   modelIds: string[];
   modelContexts?: ModelContexts;
   modelInputs?: ModelInputs;
+  modelReasoning?: ModelReasoning;
   apiKey?: string;
   activate?: boolean;
 }
@@ -350,6 +355,10 @@ export function getProviders(): Promise<ProviderState> {
 
 export function discoverProviderModels(input: DiscoverProviderModelsInput): Promise<ProviderModelDiscovery> {
   return request<ProviderModelDiscovery>('/api/providers/models', { method: 'POST', body: JSON.stringify(input) });
+}
+
+export function getProviderModelCatalog(kind: ProviderKind): Promise<ProviderModelCatalog> {
+  return request<ProviderModelCatalog>('/api/providers/catalog', { method: 'POST', body: JSON.stringify({ kind }) });
 }
 
 export function detectModelInputs(input: ModelSelection): Promise<{ supported: boolean; inputs: ModelInput[] }> {

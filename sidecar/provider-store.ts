@@ -3,9 +3,12 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { createModels } from '@earendil-works/pi-ai';
 import type { ModelInputModality, MutableModels } from '@earendil-works/pi-ai';
-import { deepseekProvider } from '@earendil-works/pi-ai/providers/deepseek';
 import { kimiCodingProvider } from '@earendil-works/pi-ai/providers/kimi-coding';
 import { assertKimiCodeCredentialCompatible } from './provider-compatibility.ts';
+import { modelContextsForProvider } from './model-contexts.ts';
+import { deepseekModels as deepseekCatalog, modelCatalogForProvider, supportedModelReasoning } from './model-catalog.ts';
+import { modelReasoningLevels } from '../src/model-config.ts';
+import type { ModelReasoning, ProviderModelCatalog } from '../src/model-config.ts';
 
 export type ProviderKind = 'deepseek' | 'openai';
 export type ModelContexts = Record<string, number>;
@@ -21,6 +24,7 @@ export interface ProviderConfig {
   modelIds: string[];
   modelContexts?: ModelContexts;
   modelInputs?: ModelInputs;
+  modelReasoning?: ModelReasoning;
   modelInputStatus?: ModelInputStatus;
   apiKey: string;
   environment?: boolean;
@@ -34,6 +38,8 @@ export interface PublicProvider {
   modelIds: string[];
   modelContexts: ModelContexts;
   modelInputs: ModelInputs;
+  modelReasoning: ModelReasoning;
+  modelMetadata: ProviderModelCatalog;
   modelInputStatus: ModelInputStatus;
   hasApiKey: boolean;
   environment: boolean;
@@ -80,6 +86,7 @@ export interface SaveProviderInput {
   modelIds?: readonly string[];
   modelContexts?: Readonly<Record<string, number | string>>;
   modelInputs?: Readonly<Record<string, readonly string[]>>;
+  modelReasoning?: Readonly<Record<string, string>>;
   apiKey?: string;
   activate?: boolean;
 }
@@ -118,14 +125,9 @@ export interface SaveSearchAccessInput {
 
 const directory = resolve(process.env.RESPROUT_CONFIG_DIR ?? '.resprout');
 const file = resolve(directory, 'providers.json');
-const deepseekModels = ['deepseek-flash', 'deepseek-v4-pro'];
-const catalog: MutableModels = createModels();
-catalog.setProvider(deepseekProvider());
-const deepseekContexts: ModelContexts = Object.fromEntries(
-  catalog.getModels('deepseek').map(model => [model.id, model.contextWindow]),
-);
+const deepseekModelIds = ['deepseek-flash', 'deepseek-v4-pro'];
 const deepseekInputs: ModelInputs = Object.fromEntries(
-  catalog.getModels('deepseek').map((model): [string, ModelInputModality[]] => [model.id, model.input ?? ['text']]),
+  deepseekCatalog.getModels('deepseek').map((model): [string, ModelInputModality[]] => [model.id, model.input ?? ['text']]),
 );
 const kimiCatalog: MutableModels = createModels();
 kimiCatalog.setProvider(kimiCodingProvider());
@@ -158,6 +160,10 @@ function isModelInputStatus(value: unknown): value is ModelInputStatus {
   return isRecord(value) && Object.values(value).every(item => item === 'verified');
 }
 
+function isModelReasoning(value: unknown): value is ModelReasoning {
+  return isRecord(value) && Object.values(value).every(item => typeof item === 'string' && modelReasoningLevels.includes(item as ModelReasoning[string]));
+}
+
 function isProviderConfig(value: unknown): value is ProviderConfig {
   if (!isRecord(value)) return false;
   return typeof value.id === 'string'
@@ -168,6 +174,7 @@ function isProviderConfig(value: unknown): value is ProviderConfig {
     && typeof value.apiKey === 'string'
     && (value.modelContexts === undefined || isNumberRecord(value.modelContexts))
     && (value.modelInputs === undefined || isModelInputs(value.modelInputs))
+    && (value.modelReasoning === undefined || isModelReasoning(value.modelReasoning))
     && (value.modelInputStatus === undefined || isModelInputStatus(value.modelInputStatus))
     && (value.environment === undefined || typeof value.environment === 'boolean');
 }
@@ -188,7 +195,7 @@ function environmentProvider(): ProviderConfig | null {
     name: 'DeepSeek（环境变量）',
     kind: 'deepseek',
     baseUrl: process.env.DEEPSEEK_BASE_URL ?? 'https://api.deepseek.com',
-    modelIds: deepseekModels,
+    modelIds: deepseekModelIds,
     apiKey,
     environment: true,
   };
@@ -211,7 +218,7 @@ export function knownProviderInputs(provider: ProviderConfig): ModelInputs | nul
 export function providerModelInputs(provider: ProviderConfig, modelId: string): ModelInputModality[] {
   return knownProviderInputs(provider)?.[modelId]
     ?? provider.modelInputs?.[modelId]
-    ?? (provider.kind === 'deepseek' ? catalog.getModel('deepseek', modelId)?.input ?? ['text'] : ['text']);
+    ?? (provider.kind === 'deepseek' ? deepseekCatalog.getModel('deepseek', modelId)?.input ?? ['text'] : ['text']);
 }
 
 function publicProvider(provider: ProviderConfig): PublicProvider {
@@ -221,15 +228,17 @@ function publicProvider(provider: ProviderConfig): PublicProvider {
     kind: provider.kind,
     baseUrl: provider.baseUrl,
     modelIds: provider.modelIds,
-    modelContexts: {
-      ...(provider.kind === 'deepseek' ? deepseekContexts : {}),
-      ...(provider.modelContexts ?? {}),
-    },
+    modelContexts: modelContextsForProvider(provider),
     modelInputs: {
       ...(knownProviderInputs(provider) ?? {}),
       ...(provider.kind === 'deepseek' ? deepseekInputs : {}),
       ...(provider.modelInputs ?? {}),
     },
+    modelReasoning: Object.fromEntries(provider.modelIds.flatMap(id => {
+      const level = supportedModelReasoning(provider, id, provider.modelReasoning?.[id]);
+      return level ? [[id, level] as const] : [];
+    })),
+    modelMetadata: modelCatalogForProvider(provider),
     modelInputStatus: provider.modelInputStatus ?? {},
     hasApiKey: Boolean(provider.apiKey),
     environment: Boolean(provider.environment),
@@ -319,6 +328,11 @@ export async function saveProvider(input: SaveProviderInput): Promise<ProviderSt
     const values = Array.isArray(configured) ? [...new Set(configured.filter(isModelInputModality))] : [];
     return values.length ? [[id, values] as const] : [];
   }));
+  const reasoningInput = input.modelReasoning === undefined ? (existing?.modelReasoning ?? {}) : input.modelReasoning;
+  const modelReasoning: ModelReasoning = Object.fromEntries(modelIds.flatMap(id => {
+    const level = supportedModelReasoning({ kind }, id, reasoningInput[id]);
+    return level ? [[id, level] as const] : [];
+  }));
   const provider: ProviderConfig = {
     id: existing?.id ?? randomUUID(),
     name,
@@ -327,6 +341,7 @@ export async function saveProvider(input: SaveProviderInput): Promise<ProviderSt
     modelIds,
     modelContexts,
     modelInputs,
+    modelReasoning,
     modelInputStatus: baseUrl === existing?.baseUrl ? existing.modelInputStatus : {},
     apiKey,
   };
@@ -381,13 +396,13 @@ export function resolveProviderAccess(input: ProviderAccessInput = {}): Provider
 }
 
 export function resolveSearchAccess(): SearchAccess | null {
-  const providers = allProviders();
-  const deepseek = providers.find(provider => provider.kind === 'deepseek' && provider.apiKey);
-  if (deepseek) return { apiKey: deepseek.apiKey, baseUrl: deepseek.baseUrl, source: 'provider' };
   const search = state.search;
   if (search?.apiKey) {
     return { apiKey: search.apiKey, baseUrl: search.baseUrl, source: 'dedicated' };
   }
+  const providers = allProviders();
+  const deepseek = providers.find(provider => provider.kind === 'deepseek' && provider.apiKey);
+  if (deepseek) return { apiKey: deepseek.apiKey, baseUrl: deepseek.baseUrl, source: 'provider' };
   const environmentApiKey = process.env.DEEPSEEK_API_KEY;
   if (environmentApiKey) {
     return {

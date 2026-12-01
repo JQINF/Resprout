@@ -12,6 +12,8 @@ import type { InlineMath, Math as MathNode } from 'mdast-util-math';
 import type { Node as UnistNode } from 'unist';
 import type { Plugin } from 'unified';
 import { looksLikeCode, looksLikeDiagram, normalizeMarkdown, normalizeMathSource, unicodeMathPattern } from './markdown-normalize.ts';
+import KnowledgeSources from './KnowledgeSources.tsx';
+import type { KnowledgeSource } from './session.ts';
 import 'highlight.js/styles/github.css';
 import 'katex/dist/katex.min.css';
 
@@ -22,6 +24,7 @@ interface AstParent extends UnistNode {
 interface MarkdownContentProps {
   content: string;
   fitMath?: boolean;
+  knowledgeSources?: KnowledgeSource[];
 }
 
 function textContent(value: ReactNode): string {
@@ -273,11 +276,48 @@ export const MarkdownLine = memo(function MarkdownLine({ content }: { content: s
   );
 });
 
-function MarkdownContent({ content, fitMath = false }: MarkdownContentProps) {
+function renderSourceContent(content: string) {
+  return <MarkdownContent content={content} fitMath />;
+}
+
+function MarkdownContent({ content, fitMath = false, knowledgeSources }: MarkdownContentProps) {
+  const markdown = normalizeMarkdown(content);
+  let renderers = fitMath ? fittedComponents : components;
+  const introductorySources: KnowledgeSource[] = [];
+  if (knowledgeSources?.length) {
+    const lines = markdown.split('\n');
+    const headings = new Set(lines);
+    const sourcesByHeading = new Map<string, KnowledgeSource[]>();
+    for (const source of knowledgeSources) {
+      const titles = new Set(source.sections?.map(section => normalizeMarkdown(`## ${section}`)));
+      let placed = false;
+      for (const heading of titles) {
+        if (!headings.has(heading)) continue;
+        const sources = sourcesByHeading.get(heading) ?? [];
+        sources.push(source);
+        sourcesByHeading.set(heading, sources);
+        placed = true;
+      }
+      if (!placed) introductorySources.push(source);
+    }
+    renderers = {
+      ...renderers,
+      h2({ node, ...props }) {
+        const sources = sourcesByHeading.get(lines[(node?.position?.start.line ?? 0) - 1] ?? '');
+        return <><h2 {...props} />{sources && <KnowledgeSources sources={sources} renderContent={renderSourceContent} />}</>;
+      },
+    };
+  }
   return (
     <div className="markdown-body">
-      <ReactMarkdown remarkPlugins={mathRemarkPlugins} rehypePlugins={[rehypeHighlight, rehypeKatex]} components={fitMath ? fittedComponents : components}>
-        {normalizeMarkdown(content)}
+      {!!introductorySources.length && (
+        <details className="knowledge-source-overview nodrag nopan">
+          <summary>出处 · {introductorySources.length} 条</summary>
+          <KnowledgeSources sources={introductorySources} renderContent={renderSourceContent} showLabel={false} />
+        </details>
+      )}
+      <ReactMarkdown remarkPlugins={mathRemarkPlugins} rehypePlugins={[rehypeHighlight, rehypeKatex]} components={renderers}>
+        {markdown}
       </ReactMarkdown>
     </div>
   );
