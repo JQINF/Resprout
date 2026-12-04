@@ -38,6 +38,7 @@ import { acceptEmbeddedPreviewResult, clearEmbeddedPreviewRequests } from './emb
 import { hasValidApiToken, isAllowedLocalHost, isAllowedLocalOrigin, isApplicationJson } from './local-api-security.ts';
 import { modelContextsForProvider } from './model-contexts.ts';
 import { modelCatalogForProvider } from './model-catalog.ts';
+import { prepareMessagesForModel } from './image-input.ts';
 import { estimateKnowledgeRequestTokens, knowledgeRefinementBudget } from '../src/context-budget.ts';
 
 type SearchAccessInput = Required<SaveSearchAccessInput>;
@@ -331,8 +332,17 @@ async function handleChat(request: IncomingMessage, response: ServerResponse): P
     return;
   }
 
+  let preparedMessages = messages;
+  if (hasImages) {
+    try {
+      preparedMessages = await prepareMessagesForModel(messages, selected.provider, modelId);
+    } catch (error) {
+      writeJson(response, 400, { error: errorMessage(error) });
+      return;
+    }
+  }
   const context: Context = {
-    messages: messages.map(message => contextMessage(message, selected.provider.id, modelId)),
+    messages: preparedMessages.map(message => contextMessage(message, selected.provider.id, modelId)),
   };
   const controller = new AbortController();
   const options = readChatOptions(input.options);
@@ -403,8 +413,8 @@ async function handleChat(request: IncomingMessage, response: ServerResponse): P
         nodeId: options.requestId,
         provider: selected.provider, modelId, signal: controller.signal,
         vision: modelInputs.includes('image'),
-        prompt: messages.map(message => `${message.role}: ${typeof message.content === 'string' ? message.content : (message.content as MessageBlock[]).filter((block): block is TextContent => block.type === 'text').map(block => block.text).join('\n')}`).join('\n\n'),
-        images: messages.flatMap(message => typeof message.content === 'string' ? [] : (message.content as MessageBlock[]).filter((block): block is ImageContent => block.type === 'image')),
+        prompt: preparedMessages.map(message => `${message.role}: ${typeof message.content === 'string' ? message.content : (message.content as MessageBlock[]).filter((block): block is TextContent => block.type === 'text').map(block => block.text).join('\n')}`).join('\n\n'),
+        images: preparedMessages.flatMap(message => typeof message.content === 'string' ? [] : (message.content as MessageBlock[]).filter((block): block is ImageContent => block.type === 'image')),
         onEvent: event => writeEvent(response, event),
       });
       writeEvent(response, { type: 'text_delta', delta: text });
