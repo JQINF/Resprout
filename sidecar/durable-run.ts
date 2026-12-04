@@ -537,7 +537,7 @@ async function submitConversationAnswer(input: DurableChatInput): Promise<Answer
     if (index.submissionId) return index.submissionId;
     const tip = await tx.doc(ConversationTipDoc, conversation.id);
     if (expectedTip !== undefined && tip.requestId !== expectedTip) return null;
-    const submissionId = await conversation.submit(tx, {
+    const submissionId = await conversation.admit(tx, {
       type: 'input', content, requestId, whenBusy: 'reject',
     });
     await configure(tx, conversation.id, agent);

@@ -5,6 +5,10 @@ type ProviderContextConfig = Pick<ProviderConfig, 'kind' | 'baseUrl' | 'modelCon
 
 let catalog: Map<string, ModelContexts> | undefined;
 
+const LEGACY_MODEL_CONTEXTS: Record<string, ModelContexts> = {
+  'https://api.openai.com/v1': { 'gpt-4': 8192 },
+};
+
 function endpointKey(value: string): string {
   const url = new URL(value);
   if (url.hostname.toLowerCase() === 'api.kimi.ai') url.hostname = 'api.kimi.com';
@@ -38,7 +42,8 @@ function builtinCatalog(): Map<string, ModelContexts> {
 function localContexts(provider: ProviderContextConfig): ModelContexts {
   if (provider.kind === 'deepseek') return deepseekContexts();
   try {
-    return builtinCatalog().get(endpointKey(provider.baseUrl)) ?? {};
+    const key = endpointKey(provider.baseUrl);
+    return { ...(LEGACY_MODEL_CONTEXTS[key] ?? {}), ...(builtinCatalog().get(key) ?? {}) };
   } catch {
     return {};
   }

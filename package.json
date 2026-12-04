@@ -49,9 +49,9 @@
     "test:agent": "node tests/browser/agent-smoke.ts"
   },
   "dependencies": {
-    "@earendil-works/chord": "1.5.2",
-    "@earendil-works/pi-ai": "1.5.2",
-    "@earendil-works/pi-durable": "1.5.2",
+    "@earendil-works/chord": "1.8.0",
+    "@earendil-works/pi-ai": "1.8.0",
+    "@earendil-works/pi-durable": "1.8.0",
     "@mozilla/readability": "^0.6.0",
     "@xyflow/react": "^12.12.1",
     "highlight.js": "^11.12.0",
