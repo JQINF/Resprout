@@ -156,6 +156,7 @@ export interface Session {
   updatedAt?: string;
   knowledgeGroups?: KnowledgeGroup[];
   knowledgeBundleCollapsed?: boolean;
+  knowledgeBundleNodeIds?: string[];
 }
 
 export function createSession(): Session {
@@ -563,6 +564,9 @@ export function importSession(text: string): SessionSnapshot {
       template: sessionValue.template === 'project' ? 'project' : 'learning',
       createdAt: String(sessionValue.createdAt ?? new Date().toISOString()),
       ...(knowledgeGroups.length ? { knowledgeGroups } : {}),
+      ...(knowledgeGroups.length && Array.isArray(sessionValue.knowledgeBundleNodeIds) ? {
+        knowledgeBundleNodeIds: [...new Set(sessionValue.knowledgeBundleNodeIds.filter((id): id is string => typeof id === 'string' && ids.has(id)))],
+      } : {}),
       ...(typeof sessionValue.knowledgeBundleCollapsed === 'boolean' ? { knowledgeBundleCollapsed: sessionValue.knowledgeBundleCollapsed } : {}),
     },
     conversationRootIds: Array.isArray(value.conversationRootIds)

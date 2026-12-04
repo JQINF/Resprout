@@ -6,8 +6,9 @@ import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeHighlight from 'rehype-highlight';
 import rehypeKatex from 'rehype-katex';
+import katex from 'katex';
 import type { Paragraph, Root, Text as MdastText } from 'mdast';
-import type { Root as HtmlRoot, RootContent as HtmlContent } from 'hast';
+import type { Element as HtmlElement, Root as HtmlRoot, RootContent as HtmlContent } from 'hast';
 import type { InlineMath, Math as MathNode } from 'mdast-util-math';
 import type { Node as UnistNode } from 'unist';
 import type { Plugin } from 'unified';
@@ -145,6 +146,8 @@ function isMathNode(node: UnistNode): node is MathNode | InlineMath {
   return node.type === 'math' || node.type === 'inlineMath';
 }
 
+const bareMathProsePattern = /(?<![\\A-Za-z])(?:where|when|because|since|therefore|thus|which|means?|equals?|nonzero|defined|undefined|is|are|and|or|for|with|without|the)(?![A-Za-z])/i;
+
 const remarkBareMath: Plugin<[], Root> = () => (tree: Root): void => {
   function visit(parent: AstParent): void {
     for (let index = 0; index < parent.children.length; index += 1) {
@@ -155,7 +158,7 @@ const remarkBareMath: Plugin<[], Root> = () => (tree: Root): void => {
         if (text && isText(text)) {
           const value = text.value.trim();
           const startsWithMath = /^(?:\\|[A-Za-z](?:\s*[=^_]|\())/.test(value);
-          if (value && startsWithMath && /\\[A-Za-z]+/.test(value) && !/[`$]/.test(value) && !/\p{Script=Han}/u.test(value) && !looksLikeCode(value) && !looksLikeDiagram(value)) {
+          if (value && startsWithMath && /\\[A-Za-z]+/.test(value) && !/[`$]/.test(value) && !/\p{Script=Han}/u.test(value) && !bareMathProsePattern.test(value) && !looksLikeCode(value) && !looksLikeDiagram(value)) {
             const mathNode: MathNode = {
               type: 'math',
               value,
@@ -229,6 +232,49 @@ const remarkUnicodeMath: Plugin<[], Root> = () => (tree: Root): void => {
 
 const mathRemarkPlugins = [remarkGfm, remarkMath, remarkBareMath, remarkUnicodeMath];
 
+function mathText(node: HtmlRoot | HtmlContent): string {
+  if (node.type === 'text') return node.value;
+  return 'children' in node ? node.children.map(child => mathText(child)).join('') : '';
+}
+
+const rehypeMathErrorFallback: Plugin<[], HtmlRoot> = () => tree => {
+  function visit(parent: HtmlRoot | HtmlElement): void {
+    for (let index = 0; index < parent.children.length; index += 1) {
+      const element = parent.children[index];
+      if (element?.type !== 'element') continue;
+      const code = element.tagName === 'pre'
+        ? element.children.find((child): child is HtmlElement => child.type === 'element' && child.tagName === 'code')
+        : element;
+      if (!code) continue;
+      const classes = code.properties.className;
+      const classList = Array.isArray(classes) ? classes : [];
+      const languageMath = classList.includes('language-math');
+      const mathDisplay = classList.includes('math-display');
+      const mathInline = classList.includes('math-inline');
+      if (!languageMath && !mathDisplay && !mathInline) {
+        visit(element);
+        continue;
+      }
+      const displayMode = element.tagName === 'pre' || mathDisplay;
+      const value = mathText(element);
+      try {
+        katex.renderToString(value, { displayMode, throwOnError: true });
+      } catch (error) {
+        parent.children[index] = {
+          type: 'element',
+          tagName: 'code',
+          properties: {
+            className: ['math-error', ...(displayMode ? ['math-error-display'] : [])],
+            title: String(error),
+          },
+          children: [{ type: 'text', value }],
+        };
+      }
+    }
+  }
+  visit(tree);
+};
+
 const rehypeLinePreview: Plugin<[], HtmlRoot> = () => tree => {
   const preview: HtmlContent[] = [];
   let remaining = 400;
@@ -270,7 +316,7 @@ const rehypeLinePreview: Plugin<[], HtmlRoot> = () => tree => {
 
 export const MarkdownLine = memo(function MarkdownLine({ content }: { content: string }) {
   return (
-    <ReactMarkdown remarkPlugins={mathRemarkPlugins} rehypePlugins={[rehypeLinePreview, rehypeKatex]}>
+    <ReactMarkdown remarkPlugins={mathRemarkPlugins} rehypePlugins={[rehypeLinePreview, rehypeMathErrorFallback, rehypeKatex]}>
       {normalizeMarkdown(content)}
     </ReactMarkdown>
   );
@@ -316,7 +362,7 @@ function MarkdownContent({ content, fitMath = false, knowledgeSources }: Markdow
           <KnowledgeSources sources={introductorySources} renderContent={renderSourceContent} showLabel={false} />
         </details>
       )}
-      <ReactMarkdown remarkPlugins={mathRemarkPlugins} rehypePlugins={[rehypeHighlight, rehypeKatex]} components={renderers}>
+      <ReactMarkdown remarkPlugins={mathRemarkPlugins} rehypePlugins={[rehypeHighlight, rehypeMathErrorFallback, rehypeKatex]} components={renderers}>
         {markdown}
       </ReactMarkdown>
     </div>

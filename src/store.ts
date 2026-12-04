@@ -63,13 +63,13 @@ import type {
   SessionSnapshot,
   Usage,
 } from './session.ts';
-import { makeRoomForChild, makeRoomForMultiChildren, makeRoomForPosition, placementNodeBounds } from './node-placement.ts';
+import { applyNodeRelocations, makeRoomForChild, makeRoomForMultiChildren, makeRoomForPosition, placementNodeBounds } from './node-placement.ts';
 import { buildConversationThreads, conversationThreadForNode } from './conversation-thread.ts';
-import { relocateNodesWithAnimation } from './animate-node-relocations.ts';
+import { animateNodePositionChanges } from './animate-node-relocations.ts';
 import { deletePdfFile, savePdfFile } from './pdf-store.ts';
 import { assetReferencedByOtherSessions, hasSessionRecord, saveSessionSnapshot } from './session-library.ts';
 import { collectKnowledgePaths, refineKnowledge as requestKnowledgeRefinement } from './knowledge-refinement.ts';
-import { knowledgeBundleGeometry, knowledgeBundleId, positionKnowledgeAnswer, positionKnowledgeResults } from './knowledge-bundle.ts';
+import { isKnowledgeBundleOriginal, knowledgeBundleGeometry, knowledgeBundleId, positionKnowledgeAnswer, positionKnowledgeResults } from './knowledge-bundle.ts';
 
 const interactiveDiagnostics = new DiagnosticBundleStore(24);
 const generationControllers = new Map<string, { controller: AbortController; runId: string }>();
@@ -165,7 +165,6 @@ export interface ResproutStore {
   setQuickActions(value: QuickAction[] | ((actions: QuickAction[]) => QuickAction[])): void;
   setActiveNode(id: string | null): void;
   refineKnowledge(): Promise<void>;
-  toggleKnowledgeBundle(): void;
   revealKnowledgeNode(id: string): void;
   deleteKnowledgeGroup(groupId: string): void;
   pinNode(id: string): void;
@@ -400,11 +399,6 @@ export function consumeManualNodeCreation(id: string): boolean {
   return created;
 }
 
-function revealOriginalForCreation(session: Session, groupId?: string): Session {
-  return !groupId && session.knowledgeGroups?.length && session.knowledgeBundleCollapsed !== false
-    ? { ...session, knowledgeBundleCollapsed: false } : session;
-}
-
 function nodesAfterKnowledgeViewSwitch(state: ResproutStore): ConversationNode[] {
   const restored = state.pinnedRestore?.nodes.find(node => node.id === state.pinnedRestore?.pinnedId);
   return state.nodes.map(node => {
@@ -475,27 +469,12 @@ export const useStore = create<ResproutStore>()((set, get) => ({
     set({ activeNodeId: id });
   },
 
-  toggleKnowledgeBundle() {
-    set(state => {
-      if (!state.session.knowledgeGroups?.length) return state;
-      const collapsed = state.session.knowledgeBundleCollapsed === false;
-      return {
-        session: { ...state.session, knowledgeBundleCollapsed: collapsed },
-        nodes: collapsed ? nodesAfterKnowledgeViewSwitch(state) : state.nodes,
-        ...(collapsed ? { pinnedNodeId: null, pinnedRestore: null, knowledgeFocusId: null } : {}),
-      };
-    });
-  },
-
   revealKnowledgeNode(id) {
     const current = get();
     const node = current.nodes.find(item => item.id === id);
     if (!node) return;
     const unpin = Boolean(current.pinnedNodeId);
     set({
-      session: !node.data.knowledgeGroupId && current.session.knowledgeGroups?.length
-        ? { ...current.session, knowledgeBundleCollapsed: false }
-        : current.session,
       ...(unpin ? { nodes: nodesAfterKnowledgeViewSwitch(current), pinnedNodeId: null, pinnedRestore: null } : {}),
       knowledgeFocusId: id,
     });
@@ -510,13 +489,14 @@ export const useStore = create<ResproutStore>()((set, get) => ({
     const edges = current.edges.filter(edge => !removed.has(edge.source) && !removed.has(edge.target));
     const unpin = Boolean(current.pinnedNodeId && removed.has(current.pinnedNodeId));
     const nodes = unpin ? nodesAfterKnowledgeViewSwitch(current) : current.nodes;
-    const restoreOriginal = groups.length === 1 && current.session.knowledgeBundleCollapsed !== false;
-    const original = restoreOriginal ? nodes.find(node => !node.data.knowledgeGroupId) : undefined;
+    const restoreOriginal = groups.length === 1;
+    const original = restoreOriginal ? nodes.find(node => isKnowledgeBundleOriginal(node, current.session)) : undefined;
     set({
       session: {
         ...current.session,
         knowledgeGroups: groups.filter(group => group.id !== groupId),
-        knowledgeBundleCollapsed: groups.length > 1 ? current.session.knowledgeBundleCollapsed : undefined,
+        knowledgeBundleCollapsed: groups.length > 1 ? true : undefined,
+        knowledgeBundleNodeIds: groups.length > 1 ? current.session.knowledgeBundleNodeIds : undefined,
       },
       nodes: pruneOrphanHighlights(nodes.filter(node => !removed.has(node.id)), edges),
       edges,
@@ -565,6 +545,7 @@ export const useStore = create<ResproutStore>()((set, get) => ({
           ...state.session,
           knowledgeGroups: [...(state.session.knowledgeGroups ?? []), group],
           knowledgeBundleCollapsed: true,
+          knowledgeBundleNodeIds: state.nodes.filter(node => !node.data.knowledgeGroupId).map(node => node.id),
         },
         nodes: [...nodesAfterKnowledgeViewSwitch(state), answer],
         pinnedNodeId: null,
@@ -638,7 +619,7 @@ export const useStore = create<ResproutStore>()((set, get) => ({
     manualNodeCreations.add(id);
     const placement = makeRoomForPosition({ x: center.x - 140, y: center.y - 60 }, { w: 280, h: 120 }, placementOccupants(get().nodes, get().edges, get().conversationRootIds, groupId, get().pinnedNodeId).filter(node => node.id !== sourceId));
     const position = placement.position;
-    const relocatedNodes = relocateNodesWithAnimation(get().nodes, placement.relocations);
+    const relocatedNodes = applyNodeRelocations(get().nodes, placement.relocations);
     set(state => {
       const nodeType: NodeType = sourceId ? 'question' : !state.nodes.some(node => node.data.knowledgeGroupId === groupId) ? 'root' : 'chat';
       const source = sourceId ? state.nodes.find(node => node.id === sourceId) ?? null : null;
@@ -662,7 +643,7 @@ export const useStore = create<ResproutStore>()((set, get) => ({
         ...(sourceHandle ? { sourceHandle } : {}),
         data: { kind: 'derive', thinking: '', streaming: false, error: '', quote: '', anchor: null, highlightId: null },
       }] : state.edges;
-      return { nodes, edges, session: revealOriginalForCreation(state.session, groupId) };
+      return { nodes, edges };
     });
   },
 
@@ -675,7 +656,7 @@ export const useStore = create<ResproutStore>()((set, get) => ({
     const size = { w: defaultSize.width, h: defaultSize.height };
     const placement = makeRoomForPosition({ x: center.x - size.w / 2, y: center.y - size.h / 2 }, size, placementOccupants(get().nodes, get().edges, get().conversationRootIds, groupId, get().pinnedNodeId).filter(node => node.id !== sourceId));
     const position = placement.position;
-    const relocatedNodes = relocateNodesWithAnimation(get().nodes, placement.relocations);
+    const relocatedNodes = applyNodeRelocations(get().nodes, placement.relocations);
     set(state => {
       const source = sourceId ? state.nodes.find(node => node.id === sourceId) ?? null : null;
       const initialModel = source?.data.model ?? state.activeProvider;
@@ -707,7 +688,7 @@ export const useStore = create<ResproutStore>()((set, get) => ({
         ...(sourceHandle ? { sourceHandle } : {}),
         data: { kind: 'derive', thinking: '', streaming: false, error: '', quote: '', anchor: null, highlightId: null },
       }] : state.edges;
-      return { nodes, edges, session: revealOriginalForCreation(state.session, groupId) };
+      return { nodes, edges };
     });
   },
 
@@ -725,8 +706,8 @@ export const useStore = create<ResproutStore>()((set, get) => ({
     const size = { w: 600, h: 680 };
     const placement = makeRoomForPosition({ x: center.x - size.w / 2, y: center.y - size.h / 2 }, size, placementOccupants(get().nodes, get().edges, get().conversationRootIds, undefined, get().pinnedNodeId));
     const position = placement.position;
-    const relocatedNodes = relocateNodesWithAnimation(get().nodes, placement.relocations);
-    set(state => {
+    const relocatedNodes = applyNodeRelocations(get().nodes, placement.relocations);
+    set(() => {
       const data: ConversationNodeData = {
         nodeType: 'reference',
         role: 'reference',
@@ -744,7 +725,6 @@ export const useStore = create<ResproutStore>()((set, get) => ({
         highlights: [],
       };
       return {
-        session: revealOriginalForCreation(state.session),
         nodes: relocatedNodes.concat({
           id,
           type: 'pdf',
@@ -771,8 +751,8 @@ export const useStore = create<ResproutStore>()((set, get) => ({
     const size = { w: 440, h: 460 };
     const placement = makeRoomForPosition({ x: center.x - size.w / 2, y: center.y - size.h / 2 }, size, placementOccupants(get().nodes, get().edges, get().conversationRootIds, undefined, get().pinnedNodeId));
     const position = placement.position;
-    const relocatedNodes = relocateNodesWithAnimation(get().nodes, placement.relocations);
-    set(state => {
+    const relocatedNodes = applyNodeRelocations(get().nodes, placement.relocations);
+    set(() => {
       const data: ConversationNodeData = {
         nodeType: 'reference',
         role: 'reference',
@@ -789,7 +769,6 @@ export const useStore = create<ResproutStore>()((set, get) => ({
         highlights: [],
       };
       return {
-        session: revealOriginalForCreation(state.session),
         nodes: relocatedNodes.concat({
           id,
           type: 'image',
@@ -847,9 +826,8 @@ export const useStore = create<ResproutStore>()((set, get) => ({
       size,
       placementOccupants(get().nodes, get().edges, get().conversationRootIds, groupId, get().pinnedNodeId).filter(node => node.id !== sourceId),
     );
-    const relocatedNodes = relocateNodesWithAnimation(get().nodes, placement.relocations);
+    const relocatedNodes = applyNodeRelocations(get().nodes, placement.relocations);
     set(state => ({
-      session: revealOriginalForCreation(state.session, groupId),
       conversationRootIds: [...state.conversationRootIds, id],
       nodes: relocatedNodes.concat({
         id,
@@ -948,7 +926,7 @@ export const useStore = create<ResproutStore>()((set, get) => ({
         ? makeRoomForPosition(preferredPosition, size, occupants)
         : makeRoomForChild(placementSource, size, occupants, anchor?.y);
       const position = placement.position;
-      const relocatedNodes = relocateNodesWithAnimation(state.nodes, placement.relocations);
+      const relocatedNodes = applyNodeRelocations(state.nodes, placement.relocations);
       const questionNode: ConversationNode = {
         id: questionId,
         type: multi ? 'multi' : 'conversation',
@@ -1077,7 +1055,7 @@ export const useStore = create<ResproutStore>()((set, get) => ({
             y: flowPosition.y - size.h / 2,
           }, size, placementOccupants(current.nodes, current.edges, current.conversationRootIds, source.data.knowledgeGroupId, current.pinnedNodeId).filter(node => node.id !== sourceId));
     const position = placement.position;
-    const relocatedNodes = relocateNodesWithAnimation(current.nodes, placement.relocations);
+    const relocatedNodes = applyNodeRelocations(current.nodes, placement.relocations);
     const selectedModel = existing?.data.model ?? options.model ?? source.data.model ?? current.activeProvider;
     const existingSourceEdge = existing ? current.edges.find(edge => edge.target === existing.id) : null;
     const selectedText = String(selection?.quote || existingSourceEdge?.data?.quote || '').trim();
@@ -1473,7 +1451,7 @@ export const useStore = create<ResproutStore>()((set, get) => ({
       placementOccupants(current.nodes, current.edges, current.conversationRootIds, source.data.knowledgeGroupId, current.pinnedNodeId),
     );
     const sessionId = current.session.id;
-    const relocatedNodes = relocateNodesWithAnimation(current.nodes, placement.relocations);
+    const relocatedNodes = applyNodeRelocations(current.nodes, placement.relocations);
     updateGenerationSession(sessionId, state => ({
       ...state,
       nodes: relocatedNodes.map((node): ConversationNode => {
@@ -1525,7 +1503,7 @@ export const useStore = create<ResproutStore>()((set, get) => ({
           placementAnchorY,
         );
     const position = placement.position;
-    const relocatedNodes = relocateNodesWithAnimation(current.nodes, placement.relocations);
+    const relocatedNodes = applyNodeRelocations(current.nodes, placement.relocations);
     const answerId = crypto.randomUUID();
     const edgeId = crypto.randomUUID();
     const selectedProvider = selectedModel
@@ -1684,14 +1662,14 @@ export const useStore = create<ResproutStore>()((set, get) => ({
     const bundleId = knowledgeBundleId(current.session.id);
     const bundleMove = changes.find(change => change.type === 'position' && change.id === bundleId);
     const bundlePosition = bundleMove?.type === 'position' ? bundleMove.position : undefined;
-    const originalIds = new Set(current.nodes.filter(node => !node.data.knowledgeGroupId).map(node => node.id));
+    const originalIds = new Set(current.nodes.filter(node => isKnowledgeBundleOriginal(node, current.session)).map(node => node.id));
     const hasOriginalMove = changes.some(change => change.type === 'position' && originalIds.has(change.id));
     const threads = buildConversationThreads(current.nodes, current.edges, current.conversationRootIds);
     changes = changes.flatMap((change): NodeChange<ConversationNode>[] => {
       if (!('id' in change)) return [change];
       if (change.id === bundleId) {
         if (change.type === 'select') {
-          return current.nodes.filter(node => !node.data.knowledgeGroupId)
+          return current.nodes.filter(node => isKnowledgeBundleOriginal(node, current.session))
             .map(node => ({ id: node.id, type: 'select', selected: change.selected }));
         }
         return [];
@@ -1702,7 +1680,7 @@ export const useStore = create<ResproutStore>()((set, get) => ({
       return [{ ...change, id: thread.rootId }];
     });
     if (bundlePosition && !hasOriginalMove && current.session.knowledgeGroups?.length && !current.pinnedNodeId) {
-      const { position } = knowledgeBundleGeometry(current.nodes, current.session.knowledgeBundleCollapsed !== false);
+      const { position } = knowledgeBundleGeometry(current.nodes, current.session.knowledgeBundleNodeIds);
       const dx = bundlePosition.x - position.x;
       const dy = bundlePosition.y - position.y;
       if (dx || dy) {
@@ -1824,13 +1802,16 @@ export const useStore = create<ResproutStore>()((set, get) => ({
 
   loadSession(value) {
     let knowledgeFocusId: string | null = null;
-    if (value.session.knowledgeGroups?.length && value.session.knowledgeBundleCollapsed === undefined) {
+    if (value.session.knowledgeGroups?.length) {
+      const groups = value.session.knowledgeGroups;
+      const needsLayout = value.session.knowledgeBundleCollapsed === undefined;
+      const originalIds = value.session.knowledgeBundleNodeIds ?? value.nodes.filter(node => !node.data.knowledgeGroupId).map(node => node.id);
       value = {
         ...value,
-        nodes: positionKnowledgeResults(value.nodes, value.session.knowledgeGroups),
-        session: { ...value.session, knowledgeBundleCollapsed: true },
+        nodes: needsLayout ? positionKnowledgeResults(value.nodes, groups, originalIds) : value.nodes,
+        session: { ...value.session, knowledgeBundleCollapsed: true, knowledgeBundleNodeIds: originalIds },
       };
-      knowledgeFocusId = value.nodes.findLast(node => node.data.knowledgeSources?.length)?.id ?? null;
+      if (needsLayout) knowledgeFocusId = value.nodes.findLast(node => node.data.knowledgeSources?.length)?.id ?? null;
     }
     knowledgeRequest?.abort();
     knowledgeRequest = null;
@@ -1975,6 +1956,9 @@ export function discardSessionCache(id: string): void {
 
 const edgesBeforeChanges: { current: ConversationEdge[] } = { current: [] };
 
-useStore.subscribe((_state, previousState) => {
+useStore.subscribe((state, previousState) => {
   edgesBeforeChanges.current = previousState.edges;
+  if (state.session.id !== previousState.session.id) return;
+  const pinnedIds = [state.pinnedNodeId, previousState.pinnedNodeId].filter((id): id is string => Boolean(id));
+  animateNodePositionChanges(previousState.nodes, state.nodes, new Set(pinnedIds));
 });

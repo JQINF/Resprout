@@ -1,6 +1,8 @@
+import { useContext } from 'react';
 import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react';
 import { useReactFlow } from '@xyflow/react';
 import type { NodeDimensionChange, NodePositionChange, XYPosition } from '@xyflow/react';
+import { CanvasPreviewContext } from './canvas-preview-context.ts';
 import { DEFAULT_ANSWER_SIZE, DEFAULT_INTERACTIVE_SIZE, interactiveFreeSize } from './session.ts';
 import { useStore } from './store.ts';
 
@@ -30,7 +32,9 @@ function cssSize(value: CSSProperties['width'] | CSSProperties['height']): numbe
 }
 
 export default function NodeResizeCorners({ id, minWidth, minHeight, aspectRatio, resizeInset, onResizeStart, onResizeEnd, onResize }: NodeResizeCornersProps) {
+  const preview = useContext(CanvasPreviewContext);
   const { getViewport } = useReactFlow();
+  if (preview) return null;
 
   function startResize(event: ReactPointerEvent<HTMLSpanElement>, direction: ResizeDirection): void {
     if (event.button !== 0) return;

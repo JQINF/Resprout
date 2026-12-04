@@ -262,13 +262,6 @@ button:not(:disabled):active { transform: translateY(0) scale(0.98); }
   border: 1px solid transparent;
   pointer-events: none;
 }
-.knowledge-bundle-frame {
-  position: absolute;
-  border: 1px solid #c5d8c7;
-  border-radius: 18px;
-  background: rgba(227, 239, 226, 0.44);
-  pointer-events: none;
-}
 .knowledge-bundle.is-collapsed {
   border-color: #c5d8c7;
   border-radius: 18px;
@@ -308,6 +301,72 @@ button:not(:disabled):active { transform: translateY(0) scale(0.98); }
 .knowledge-bundle-toggle strong { font-size: 14px; }
 .knowledge-bundle-toggle small { color: #667d6d; font-size: 11px; }
 .knowledge-bundle-action { margin-left: auto; color: #456a51; font-size: 12px; }
+.knowledge-bundle-preview {
+  width: min(1280px, calc(100% - 40px));
+  height: min(860px, calc(100dvh - 40px));
+  max-width: none;
+  max-height: none;
+  padding: 0;
+  overflow: hidden;
+  overscroll-behavior: contain;
+  border: 1px solid #dce7dc;
+  border-radius: 18px;
+  background: #fbfdfb;
+  box-shadow: 0 20px 64px rgba(43, 69, 50, 0.2);
+}
+.knowledge-bundle-preview::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgba(37, 58, 45, 0.24);
+}
+.knowledge-bundle-preview-card { display: flex; flex-direction: column; width: 100%; height: 100%; }
+.knowledge-bundle-preview-card > header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 68px;
+  padding: 12px 16px;
+  border-bottom: 1px solid #e0e9df;
+  background: #fbfdfb;
+}
+.knowledge-bundle-preview-card h1 { margin: 0; color: #294736; font-size: 16px; }
+.knowledge-bundle-preview-card header p { margin: 3px 0 0; color: #667d6d; font-size: 11px; }
+.knowledge-bundle-preview-card header button {
+  flex: none;
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  color: #496552;
+  background: transparent;
+  font-size: 22px;
+  cursor: pointer;
+}
+.knowledge-bundle-preview-card header button:hover { background: #edf4eb; }
+.knowledge-bundle-preview-body { position: relative; flex: 1; min-width: 0; min-height: 0; background: #f6f8f4; }
+.knowledge-bundle-preview .node-drag-frame { display: none; }
+.knowledge-bundle-preview .react-flow__node { cursor: default; }
+.knowledge-bundle-preview-fit {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 6px 10px;
+  border: 1px solid #dce7dc;
+  border-radius: 8px;
+  color: #415448;
+  background: #fbfdfb;
+  box-shadow: 0 3px 12px rgba(43, 69, 50, 0.08);
+  cursor: pointer;
+}
+.knowledge-bundle-preview-fit svg { width: 15px; height: 15px; }
+.knowledge-bundle-preview-empty { position: absolute; inset: 50% auto auto 50%; margin: 0; transform: translate(-50%, -50%); color: #667d6d; }
+@media (max-width: 720px) {
+  .knowledge-bundle-preview { width: calc(100% - 16px); height: calc(100dvh - 16px); }
+}
 .knowledge-result-delete {
   position: absolute;
   top: -21px;
@@ -633,7 +692,7 @@ button:not(:disabled):active { transform: translateY(0) scale(0.98); }
 .react-flow__pane.dragging::before { cursor: grabbing; }
 .react-flow__pane.selection,
 .react-flow__pane.selection::before { cursor: default; }
-.react-flow__viewport { will-change: transform; }
+.canvas-host.is-pointer-gesture .react-flow__viewport { will-change: transform; }
 .react-flow__node { font-family: inherit; }
 .react-flow__node.draggable,
 .react-flow__node.draggable.dragging { cursor: default; }
@@ -1314,6 +1373,21 @@ button:not(:disabled):active { transform: translateY(0) scale(0.98); }
 .markdown-body th { color: #385743; background: #f2f6f1; font-weight: 650; }
 .markdown-body tr:last-child td { border-bottom: 0; }
 .markdown-body img { max-width: 100%; border-radius: 8px; }
+.markdown-body .math-error, .outline-node-label .math-error {
+  display: inline-block;
+  max-width: 100%;
+  padding: 2px 5px;
+  border: 1px solid #dce3db;
+  border-radius: 4px;
+  color: #5f7165;
+  background: #f4f6f2;
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  font-size: 0.88em;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.markdown-body > .math-error, .markdown-body .math-error-display { display: block; margin: 14px 0; padding: 10px 12px; }
 .markdown-body .katex { overflow-wrap: normal; }
 .markdown-body .katex-mathml { user-select: none; }
 .markdown-body .math-display { overflow-x: auto; overflow-y: hidden; padding: 2px 0; }

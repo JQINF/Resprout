@@ -64,7 +64,7 @@ export function tidyCanvasLayout(
     ? positionKnowledgeResults([
       ...(bundle.data.knowledgeBundle?.collapsed ? normalizedNodes.filter(node => !node.data.knowledgeGroupId) : tidyLayout(originals, graphEdges)),
       ...tidyLayout(results, graphEdges),
-    ], state.session.knowledgeGroups)
+    ], state.session.knowledgeGroups, state.session.knowledgeBundleNodeIds)
     : tidyLayout(graphNodes, graphEdges);
   const byId = new Map(tidied.map(node => [node.id, node]));
   const resolveLayoutNode = (id: string) => byId.get(id) ?? byId.get(conversationThreadId(id))

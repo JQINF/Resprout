@@ -4,7 +4,7 @@
  * - 模型常用代码围栏或行内代码写公式（或示意图）；这里把“像数学”的代码转成 $/$$ 交给
  *   KaTeX，把 `$$`、`\(...\)` 等形态统一为 remark-math 可识别的分隔符。
  * - 示意图（坐标轴/表格线/箭头流程等含制表符画图字符）绝不能转给 KaTeX——整段图会被
- *   当作数学式解析失败并以红色源码输出（“红色乱码”）。
+ *   当作数学式解析失败并显示公式源码，丢失原有排版。
  */
 
 export const unicodeMathPattern = /(?<![A-Za-z0-9_])(?:[A-Za-z]+\([^()\n]*(?:\p{Script=Greek}|[_^])[^()\n]*\)|[A-Za-z\p{Script=Greek}](?:[_^](?:\{[^{}\n]+\}|[A-Za-z0-9\p{Script=Greek}]+))+(?:\([^()\n]*\))?|[\p{Script=Greek}ℝℕℤℚℂ∑∏∫√∞±≤≥≠≈∈∂∇→])(?![A-Za-z0-9_])/gu;
@@ -86,14 +86,68 @@ export function normalizeMathSyntax(content: string): string {
   );
 }
 
-export function normalizeMathSource(value: string): string {
-  let normalized = value.trim().replace(/([_^])(\d+|[A-Za-z])/g, '$1{$2}');
+const textCommandPattern = /^\\(?:textnormal|textbf|textit|textmd|textrm|textsc|textsf|textsl|texttt|textup|text|emph)(?=\s*\{)/;
+
+function textArgumentEnd(value: string, start: number): number | null {
+  const command = value.slice(start).match(textCommandPattern)?.[0];
+  if (!command) return null;
+  let open = start + command.length;
+  while (/\s/.test(value[open] ?? '')) open += 1;
+  if (value[open] !== '{') return null;
+  let depth = 0;
+  for (let index = open; index < value.length; index += 1) {
+    if (value[index] === '\\') {
+      index += 1;
+      continue;
+    }
+    if (value[index] === '{') depth += 1;
+    if (value[index] === '}') {
+      depth -= 1;
+      if (depth === 0) return index + 1;
+    }
+  }
+  return null;
+}
+
+function normalizeMathSegment(value: string): string {
+  let normalized = value.replace(/([_^])(\d+|[A-Za-z])/g, '$1{$2}');
   let previous = '';
   do {
     previous = normalized;
     normalized = normalized.replace(/([_^])\{([^{}]+)\}\1\{(\d+|[A-Za-z])\}/g, '$1{$2$3}');
   } while (normalized !== previous);
   return normalized.replace(/~/g, '\\sim ');
+}
+
+export function normalizeMathSource(value: string): string {
+  const source = value.trim();
+  let normalized = '';
+  let segmentStart = 0;
+  let index = 0;
+  const preserve = (end: number) => {
+    normalized += normalizeMathSegment(source.slice(segmentStart, index));
+    normalized += source.slice(index, end);
+    index = end;
+    segmentStart = end;
+  };
+  while (index < source.length) {
+    if (source[index] !== '\\') {
+      index += 1;
+      continue;
+    }
+    const textEnd = textArgumentEnd(source, index);
+    if (textEnd !== null) {
+      preserve(textEnd);
+      continue;
+    }
+    const next = source[index + 1];
+    if (next === '\\' || next === '~' || next === '_' || next === '^') {
+      preserve(index + 2);
+      continue;
+    }
+    index += 1;
+  }
+  return normalized + normalizeMathSegment(source.slice(segmentStart));
 }
 
 export function normalizeMarkdown(content: string): string {

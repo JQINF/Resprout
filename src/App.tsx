@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   CSSProperties,
   DragEvent as ReactDragEvent,
@@ -30,7 +30,8 @@ import MultiModelNode from './MultiModelNode.tsx';
 import ConversationThreadNode from './ConversationThreadNode.tsx';
 import { ModelSettingsContext } from './model-settings-context.ts';
 import SelectionFrame from './SelectionFrame.tsx';
-import NodeCard, { NodeDragFrame } from './NodeCard.tsx';
+import NodeCard from './NodeCard.tsx';
+import KnowledgeBundlePreview from './KnowledgeBundlePreview.tsx';
 import ImageNode from './ImageNode.tsx';
 import PinnedPanel from './PinnedPanel.tsx';
 import UpdateNotice from './UpdateNotice.tsx';
@@ -44,7 +45,7 @@ import { usePinnedDock } from './use-pinned-dock.ts';
 import { useNodeReveal } from './use-node-reveal.ts';
 import { useFlowGraph, visibleLayoutGraph } from './use-flow-graph.ts';
 import { buildConversationThreads } from './conversation-thread.ts';
-import { KNOWLEDGE_BUNDLE_HEIGHT, knowledgeBundleId, projectKnowledgeBundle } from './knowledge-bundle.ts';
+import { isKnowledgeBundleOriginal, KNOWLEDGE_BUNDLE_HEIGHT, knowledgeBundleId, projectKnowledgeBundle } from './knowledge-bundle.ts';
 import {
   canCreateFollowupFrom,
   createSession,
@@ -233,40 +234,24 @@ function InteractiveNodeLoader(props: NodeProps<ConversationFlowNode>) {
   return <Suspense fallback={<NodeLoading label="正在加载交互解释…" />}><InteractiveNode {...props} /></Suspense>;
 }
 
-function KnowledgeBundleNode({ data, draggable, positionAbsoluteX, positionAbsoluteY, width, height }: NodeProps<ConversationFlowNode>) {
-  const toggle = useStore(state => state.toggleKnowledgeBundle);
-  const { fitView } = useReactFlow();
+const OpenKnowledgeBundleContext = createContext<() => void>(() => {});
+
+function KnowledgeBundleNode({ data, draggable }: NodeProps<ConversationFlowNode>) {
+  const openPreview = useContext(OpenKnowledgeBundleContext);
   if (!data.knowledgeBundle) return null;
-  const { collapsed, count } = data.knowledgeBundle;
-  function toggleAndFit() {
-    const sessionId = useStore.getState().session.id;
-    toggle();
-    requestAnimationFrame(() => requestAnimationFrame(() => {
-      const { session, knowledgeFocusId } = useStore.getState();
-      if (session.id === sessionId && session.knowledgeBundleCollapsed === !collapsed && !knowledgeFocusId) {
-        void enqueueViewportTransition(sessionId, () => awaitViewportOperation(sessionId,
-          fitView({ padding: 0.15, duration: 260, maxZoom: 1 })));
-      }
-    }));
-  }
+  const { count } = data.knowledgeBundle;
   return (
-    <div className={`knowledge-bundle${collapsed ? ' is-collapsed' : ''}`}>
-      {!collapsed && <NodeDragFrame />}
-      {!collapsed && (
-        <ViewportPortal>
-          <div className="knowledge-bundle-frame" aria-hidden="true" style={{ left: positionAbsoluteX, top: positionAbsoluteY, width, height }} />
-        </ViewportPortal>
-      )}
+    <div className="knowledge-bundle is-collapsed">
       <button
         type="button"
         className={`knowledge-bundle-toggle nopan${draggable ? ' is-draggable' : ''}`}
-        aria-expanded={!collapsed}
-        aria-label={collapsed ? '展开原问答节点组' : '收起原问答节点组'}
-        onClick={toggleAndFit}
+        aria-haspopup="dialog"
+        aria-label="查看原问答节点组"
+        onClick={openPreview}
       >
         <DockIcon name="nodes" />
         <span><strong>原问答</strong><small>{count} 个节点</small></span>
-        <span className="knowledge-bundle-action">{collapsed ? '展开' : '收起'}</span>
+        <span className="knowledge-bundle-action">查看</span>
       </button>
       <Handle id="right" type="source" position={Position.Right} isConnectable={false} style={{ top: KNOWLEDGE_BUNDLE_HEIGHT / 2 }} />
     </div>
@@ -317,6 +302,18 @@ function Canvas({ onMessage, onOpenSettings }: { onMessage: (message: string) =>
   const { screenToFlowPosition, fitView, getViewport } = useReactFlow();
   const [connectionMenu, setConnectionMenu] = useState<ConnectionMenu | null>(null);
   const [createNodeMenu, setCreateNodeMenu] = useState<CreateNodeMenu | null>(null);
+  const [knowledgePreviewOpen, setKnowledgePreviewOpen] = useState(false);
+  const openKnowledgePreview = useCallback(() => {
+    useStore.setState({ knowledgeFocusId: null });
+    setKnowledgePreviewOpen(true);
+  }, []);
+  const closeKnowledgePreview = useCallback(() => {
+    setKnowledgePreviewOpen(false);
+    useStore.setState({ knowledgeFocusId: null });
+  }, []);
+  const knowledgePreviewTarget = useMemo(() => knowledgeFocusId
+    ? outlineJumpTarget(nodes, edges, knowledgeFocusId, null, conversationRootIds)
+    : undefined, [knowledgeFocusId, nodes, edges, conversationRootIds]);
   const canvasHostRef = useRef<HTMLDivElement>(null);
   const marqueeRef = useRef<MarqueeState | null>(null);
   const dragDepthRef = useRef(0);
@@ -338,7 +335,7 @@ function Canvas({ onMessage, onOpenSettings }: { onMessage: (message: string) =>
       const bottomRight = screenToFlowPosition({ x: Math.max(state.start.x, state.current.x), y: Math.max(state.start.y, state.current.y) });
       const current = useStore.getState();
       const next = current.nodes.map(node => {
-        if (current.session.knowledgeGroups?.length && current.session.knowledgeBundleCollapsed !== false && !node.data.knowledgeGroupId) return node;
+        if (current.session.knowledgeGroups?.length && isKnowledgeBundleOriginal(node, current.session)) return node;
         const size = canvasNodeSize(node);
         const hit = node.position.x < bottomRight.x && node.position.x + size.width > topLeft.x
           && node.position.y < bottomRight.y && node.position.y + size.height > topLeft.y;
@@ -418,12 +415,17 @@ function Canvas({ onMessage, onOpenSettings }: { onMessage: (message: string) =>
     if (!knowledgeFocusId || !nodesInitialized) return;
     const current = useStore.getState();
     if (current.knowledgeFocusId !== knowledgeFocusId) return;
-    const target = outlineJumpTarget(current.nodes, current.edges, knowledgeFocusId, null, current.conversationRootIds);
-    if (!target || !flowNodes.some(node => node.id === target.node.id)) return;
+    const target = knowledgePreviewTarget;
+    if (!target) return;
+    if (current.session.knowledgeGroups?.length && isKnowledgeBundleOriginal(target.node, current.session)) {
+      setKnowledgePreviewOpen(true);
+      return;
+    }
+    if (!flowNodes.some(node => node.id === target.node.id)) return;
     const frame = requestAnimationFrame(() => {
       if (useStore.getState().knowledgeFocusId !== knowledgeFocusId) return;
       useStore.setState({ knowledgeFocusId: null });
-      if (target.node.data.knowledgeSources?.length && current.session.knowledgeBundleCollapsed !== false) {
+      if (target.node.data.knowledgeSources?.length && current.session.knowledgeGroups?.length) {
         void enqueueViewportTransition(current.session.id, () => awaitViewportOperation(current.session.id,
           fitView({ nodes: [{ id: knowledgeBundleId(current.session.id) }, { id: target.node.id }], padding: 0.18, duration: 260, maxZoom: 1 })));
       } else {
@@ -431,7 +433,7 @@ function Canvas({ onMessage, onOpenSettings }: { onMessage: (message: string) =>
       }
     });
     return () => cancelAnimationFrame(frame);
-  }, [knowledgeFocusId, nodesInitialized, flowNodes, fitView]);
+  }, [knowledgeFocusId, knowledgePreviewTarget, nodesInitialized, flowNodes, fitView]);
 
   usePinnedDock(sessionId, canvasHostRef);
 
@@ -508,6 +510,7 @@ function Canvas({ onMessage, onOpenSettings }: { onMessage: (message: string) =>
       onDrop={dropPdfs}
     >
       <ModelSettingsContext.Provider value={onOpenSettings}>
+      <OpenKnowledgeBundleContext.Provider value={openKnowledgePreview}>
       <ReactFlow
         nodes={flowNodes}
         edges={flowEdges}
@@ -591,8 +594,24 @@ function Canvas({ onMessage, onOpenSettings }: { onMessage: (message: string) =>
         <MiniMap position="bottom-right" pannable zoomable />
         <SelectionFrame nodes={flowNodes} getSize={canvasNodeSize} onGestureChange={setSelectionGesture} />
       </ReactFlow>
+      </OpenKnowledgeBundleContext.Provider>
       </ModelSettingsContext.Provider>
       <PinnedPanel />
+      {knowledgePreviewOpen && (
+        <ModelSettingsContext.Provider value={onOpenSettings}>
+          <KnowledgeBundlePreview
+            nodes={nodes}
+            edges={edges}
+            session={session}
+            conversationRootIds={conversationRootIds}
+            focusNodeId={knowledgePreviewTarget?.node.id ?? null}
+            focusMessageId={knowledgePreviewTarget?.messageId ?? null}
+            nodeTypes={nodeTypes}
+            edgeTypes={edgeTypes}
+            onClose={closeKnowledgePreview}
+          />
+        </ModelSettingsContext.Provider>
+      )}
       {pdfDropActive && (
         <div className="pdf-drop-overlay" aria-hidden="true">
           <div><strong>松开以添加 PDF 或图片</strong><span>文件保存在本机，PDF 可选字，图片可整图提问</span></div>

@@ -11,6 +11,10 @@ export function knowledgeBundleId(sessionId: string): string {
   return `resprout:knowledge-bundle:${sessionId}`;
 }
 
+export function isKnowledgeBundleOriginal(node: ConversationNode, session: Session): boolean {
+  return !node.data.knowledgeGroupId && (!session.knowledgeBundleNodeIds || session.knowledgeBundleNodeIds.includes(node.id));
+}
+
 function bounds(nodes: ConversationNode[]) {
   return nodes.reduce((result, node) => {
     const { x, y, w, h } = placementNodeBounds(node);
@@ -18,8 +22,9 @@ function bounds(nodes: ConversationNode[]) {
   }, { left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity });
 }
 
-function originalBounds(nodes: ConversationNode[]) {
-  const original = nodes.filter(node => !node.data.knowledgeGroupId);
+function originalBounds(nodes: ConversationNode[], originalIds?: readonly string[]) {
+  const ids = originalIds ? new Set(originalIds) : null;
+  const original = nodes.filter(node => !node.data.knowledgeGroupId && (!ids || ids.has(node.id)));
   return original.length ? bounds(original) : { left: 0, top: 0, right: 0, bottom: 0 };
 }
 
@@ -32,8 +37,8 @@ export function positionKnowledgeAnswer(nodes: ConversationNode[]) {
   };
 }
 
-export function positionKnowledgeResults(nodes: ConversationNode[], groups: NonNullable<Session['knowledgeGroups']>): ConversationNode[] {
-  const area = originalBounds(nodes);
+export function positionKnowledgeResults(nodes: ConversationNode[], groups: NonNullable<Session['knowledgeGroups']>, originalIds?: readonly string[]): ConversationNode[] {
+  const area = originalBounds(nodes, originalIds);
   let y = area.top - FRAME_HEADER;
   const positions = new Map<string, { x: number; y: number }>();
   for (const group of groups) {
@@ -51,19 +56,18 @@ export function positionKnowledgeResults(nodes: ConversationNode[], groups: NonN
   });
 }
 
-export function knowledgeBundleGeometry(nodes: ConversationNode[], collapsed: boolean) {
-  const area = originalBounds(nodes);
-  const right = area.right + FRAME_PADDING;
-  const width = collapsed ? KNOWLEDGE_BUNDLE_WIDTH : Math.max(KNOWLEDGE_BUNDLE_WIDTH, right - area.left + FRAME_PADDING);
-  const height = collapsed ? KNOWLEDGE_BUNDLE_HEIGHT : Math.max(KNOWLEDGE_BUNDLE_HEIGHT, area.bottom - area.top + FRAME_HEADER + FRAME_PADDING);
-  return { position: { x: right - width, y: area.top - FRAME_HEADER }, size: { width, height } };
+export function knowledgeBundleGeometry(nodes: ConversationNode[], originalIds?: readonly string[]) {
+  const area = originalBounds(nodes, originalIds);
+  const width = KNOWLEDGE_BUNDLE_WIDTH;
+  const height = KNOWLEDGE_BUNDLE_HEIGHT;
+  return { position: { x: area.right + FRAME_PADDING - width, y: area.top - FRAME_HEADER }, size: { width, height } };
 }
 
 export function projectKnowledgeBundle(nodes: ConversationNode[], edges: ConversationEdge[], session: Session, pinnedId?: string | null) {
   if (!session.knowledgeGroups?.length || pinnedId) return { nodes, edges };
-  const original = nodes.filter(node => !node.data.knowledgeGroupId);
-  const collapsed = session.knowledgeBundleCollapsed !== false;
-  const { position, size } = knowledgeBundleGeometry(nodes, collapsed);
+  const original = nodes.filter(node => isKnowledgeBundleOriginal(node, session));
+  const originalIds = new Set(original.map(node => node.id));
+  const { position, size } = knowledgeBundleGeometry(nodes, session.knowledgeBundleNodeIds);
   const id = knowledgeBundleId(session.id);
   const bundle: ConversationNode = {
     id,
@@ -72,7 +76,7 @@ export function projectKnowledgeBundle(nodes: ConversationNode[], edges: Convers
     style: { ...size, pointerEvents: 'none' },
     measured: size,
     draggable: original.length > 0,
-    dragHandle: collapsed ? '.knowledge-bundle-toggle' : '.node-drag-edge',
+    dragHandle: '.knowledge-bundle-toggle',
     selectable: original.length > 0,
     selected: original.length > 0 && original.every(node => node.selected),
     deletable: false,
@@ -81,13 +85,13 @@ export function projectKnowledgeBundle(nodes: ConversationNode[], edges: Convers
     data: {
       role: 'user', nodeType: 'root', content: '原问答', model: null,
       pending: false, error: '', createdAt: 0,
-      knowledgeBundle: { collapsed, count: original.length },
+      knowledgeBundle: { collapsed: true, count: original.length },
     },
   };
   const resultNodes = nodes.filter(node => node.data.knowledgeGroupId);
-  const visible = collapsed ? resultNodes : nodes;
+  const visible = nodes.filter(node => node.data.knowledgeGroupId || !originalIds.has(node.id));
   const visibleIds = new Set(visible.map(node => node.id));
-  const visibleEdges = collapsed ? edges.filter(edge => visibleIds.has(edge.source) && visibleIds.has(edge.target)) : edges;
+  const visibleEdges = edges.filter(edge => visibleIds.has(edge.source) && visibleIds.has(edge.target));
   const links: ConversationEdge[] = resultNodes.filter(node => node.data.knowledgeSources?.length).map(node => ({
     id: `${id}:refines:${node.id}`,
     source: id,
